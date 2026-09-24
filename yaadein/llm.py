@@ -1,8 +1,27 @@
 """The text-generation backend used to distill transcripts into memory
 candidates during extraction (see extractor.py's DISTILL stage).
+
+Two backends implement `TextGenerator`:
+- `OpenRouterGenerator`: hosted models, nothing loaded locally. The default
+  whenever an OpenRouter key is configured.
+- `OllamaGenerator`: a model on the local Ollama server.
+
+`build_generator()` returns the one `config.LLM_PROVIDER` selects.
 """
 
-from typing import Protocol
+import json
+import logging
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional, Protocol, Sequence
+
+import httpx
+
+logger = logging.getLogger(__name__)
 
 
 class TextGenerator(Protocol):
@@ -13,18 +32,246 @@ class TextGenerator(Protocol):
         ...
 
 
+class CallLog:
+    """Which model answered each call made on the current thread, and at what
+    cost. Extraction runs one transcript per thread, so the extractor takes the
+    log after a pass and writes it to the audit trail."""
+
+    def __init__(self):
+        self._local = threading.local()
+
+    def add(self, model: str, cost_usd: float = 0.0) -> None:
+        self._entries().append({"model": model, "cost_usd": round(cost_usd, 6)})
+
+    def take(self) -> list:
+        """Return this thread's calls since the last take, and start a new log."""
+        entries = self._entries()
+        self._local.entries = []
+        return entries
+
+    def _entries(self) -> list:
+        if not hasattr(self._local, "entries"):
+            self._local.entries = []
+        return self._local.entries
+
+
+class GenerationError(RuntimeError):
+    """A model call failed. Extraction records the error and leaves the
+    transcript unprocessed, so the next pass retries it; nothing is lost."""
+
+
+class BudgetExceeded(GenerationError):
+    """This month's hosted-model budget is used up."""
+
+
+class SpendLedger:
+    """Month-by-month record of hosted-model spend, persisted as JSON so the
+    budget holds across restarts.
+
+    Thread-safe within the daemon (the watcher and /memory/extract can extract
+    at the same time). The cap is checked before each call and charged after,
+    so concurrent calls can overshoot it by at most one call each, a few cents.
+    """
+
+    def __init__(self, path: Path, monthly_budget_usd: float):
+        self._path = path
+        self._budget = monthly_budget_usd
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _month() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m")
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self._path.read_text())
+            return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def spent_this_month(self) -> float:
+        with self._lock:
+            return float(self._load().get(self._month(), 0.0))
+
+    def check(self) -> None:
+        """Raise BudgetExceeded once this month's spend has reached the cap."""
+        spent = self.spent_this_month()
+        if spent >= self._budget:
+            raise BudgetExceeded(
+                f"monthly LLM budget of ${self._budget:.2f} reached (${spent:.4f} spent in "
+                f"{self._month()}); extraction resumes next month, or raise "
+                "YAADEIN_LLM_MONTHLY_BUDGET_USD"
+            )
+
+    def record(self, cost_usd: float) -> None:
+        """Add one call's cost to this month's total (written atomically)."""
+        if cost_usd <= 0:
+            return
+        with self._lock:
+            data = self._load()
+            month = self._month()
+            data[month] = round(float(data.get(month, 0.0)) + cost_usd, 6)
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._path.with_name(f"{self._path.name}.{os.getpid()}.tmp")
+            temporary.write_text(json.dumps(data, indent=2) + "\n")
+            temporary.replace(self._path)
+
+
+# Worth retrying: timeouts, conflicts, rate limits and upstream/provider outages.
+_RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+
+
+class OpenRouterGenerator:
+    """TextGenerator backed by hosted models on OpenRouter.
+
+    - Privacy: every request sets `provider.data_collection = "deny"`, so
+      OpenRouter only routes to providers that neither store nor train on
+      prompts. Transcripts are also redacted before they reach any generator.
+    - Resilience: `models` is an ordered fallback list that OpenRouter walks
+      when a model is unavailable; transient failures (rate limits, 5xx,
+      network errors) are retried here with exponential backoff.
+    - Cost: each response's reported cost is charged to a SpendLedger, which
+      refuses further calls once the monthly budget is reached.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        models: Sequence[str],
+        *,
+        ledger: SpendLedger,
+        base_url: str = "https://openrouter.ai/api/v1",
+        timeout_seconds: float = 180.0,
+        max_attempts: int = 3,
+        backoff_seconds: float = 2.0,
+        max_output_tokens: int = 16000,
+        transport: Optional[httpx.BaseTransport] = None,
+    ):
+        if not api_key:
+            raise GenerationError(
+                "no OpenRouter API key: set OPENROUTER_API_KEY, or YAADEIN_LLM_PROVIDER=ollama to run locally"
+            )
+        if not models:
+            raise GenerationError("YAADEIN_OPENROUTER_MODELS lists no models")
+        self._models = list(models)
+        self._ledger = ledger
+        self.calls = CallLog()
+        self._max_attempts = max(1, max_attempts)
+        self._backoff_seconds = backoff_seconds
+        self._max_output_tokens = max_output_tokens
+        self._client = httpx.Client(
+            base_url=base_url,
+            timeout=timeout_seconds,
+            transport=transport,
+            headers={"Authorization": f"Bearer {api_key}", "X-Title": "Yaadein"},
+        )
+
+    def generate(self, prompt: str) -> str:
+        """Complete `prompt` with the first available model; raise GenerationError on failure."""
+        self._ledger.check()
+        payload = {
+            "models": self._models,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+            "max_tokens": self._max_output_tokens,
+            "provider": {"data_collection": "deny"},
+            "reasoning": {"exclude": True},  # thinking still happens; only the answer comes back
+            "usage": {"include": True},
+        }
+        failure = "no attempt made"
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                response = self._client.post("/chat/completions", json=payload)
+            except httpx.TransportError as error:
+                failure = f"network error ({type(error).__name__})"
+            else:
+                if response.status_code == 200:
+                    return self._content(response)
+                failure = f"HTTP {response.status_code}: {self._error_message(response)}"
+                if response.status_code not in _RETRYABLE_STATUS:
+                    raise GenerationError(f"OpenRouter request failed, {failure}")
+            if attempt < self._max_attempts:
+                delay = self._backoff_seconds * 4 ** (attempt - 1)
+                logger.warning(
+                    "OpenRouter attempt %d/%d failed (%s); retrying in %.0fs",
+                    attempt, self._max_attempts, failure, delay,
+                )
+                time.sleep(delay)
+        raise GenerationError(f"OpenRouter request failed after {self._max_attempts} attempts, {failure}")
+
+    def _content(self, response: httpx.Response) -> str:
+        try:
+            body = response.json()
+        except ValueError as error:
+            raise GenerationError("OpenRouter returned a response that isn't JSON") from error
+        # A 200 can still carry an error object, e.g. when the upstream provider fails.
+        if body.get("error"):
+            raise GenerationError(f"OpenRouter returned an error: {self._describe(body['error'])}")
+        cost = float((body.get("usage") or {}).get("cost") or 0)
+        self._ledger.record(cost)
+        self.calls.add(str(body.get("model") or self._models[0]), cost)
+        choice = (body.get("choices") or [{}])[0]
+        content = (choice.get("message") or {}).get("content") or ""
+        if not content.strip():
+            raise GenerationError(
+                f"{body.get('model', 'the model')} returned no text (finish_reason={choice.get('finish_reason')})"
+            )
+        logger.info("extraction model: %s", body.get("model"))
+        return content
+
+    @classmethod
+    def _error_message(cls, response: httpx.Response) -> str:
+        try:
+            return cls._describe(response.json().get("error", ""))
+        except ValueError:
+            return response.text[:300]
+
+    @staticmethod
+    def _describe(error) -> str:
+        message = error.get("message", error) if isinstance(error, dict) else error
+        return str(message)[:300]
+
+
 class OllamaGenerator:
     """TextGenerator backed by a local Ollama LLM (see config.LLM_MODEL)."""
 
     def __init__(self):
         from llama_index.llms.ollama import Ollama
-        from config import LLM_MODEL, OLLAMA_BASE_URL
+        from config import LLM_MODEL, LLM_TIMEOUT_SECONDS, OLLAMA_BASE_URL
 
+        self._model = LLM_MODEL
         self._llm = Ollama(
             model=LLM_MODEL, base_url=OLLAMA_BASE_URL,
-            request_timeout=120.0, context_window=8192,
+            request_timeout=LLM_TIMEOUT_SECONDS, context_window=8192,
         )
+        self.calls = CallLog()
 
     def generate(self, prompt: str) -> str:
         """Send `prompt` to the local LLM and return its completion text."""
-        return self._llm.complete(prompt).text
+        text = self._llm.complete(prompt).text
+        self.calls.add(f"ollama/{self._model}")
+        return text
+
+
+@lru_cache(maxsize=1)
+def build_generator() -> TextGenerator:
+    """The process-wide generator for config.LLM_PROVIDER. Cached, so every
+    extraction reuses one HTTP connection pool instead of building a client per call."""
+    from config import (
+        LLM_MONTHLY_BUDGET_USD, LLM_PROVIDER, LLM_TIMEOUT_SECONDS, MEMORY_LLM_SPEND_LOG,
+        OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_MODELS,
+    )
+
+    if LLM_PROVIDER == "openrouter":
+        logger.info("extraction LLM: OpenRouter (%s), budget $%.2f/month", ", ".join(OPENROUTER_MODELS), LLM_MONTHLY_BUDGET_USD)
+        return OpenRouterGenerator(
+            OPENROUTER_API_KEY,
+            OPENROUTER_MODELS,
+            ledger=SpendLedger(MEMORY_LLM_SPEND_LOG, LLM_MONTHLY_BUDGET_USD),
+            base_url=OPENROUTER_BASE_URL,
+            timeout_seconds=LLM_TIMEOUT_SECONDS,
+        )
+    if LLM_PROVIDER == "ollama":
+        logger.info("extraction LLM: local Ollama")
+        return OllamaGenerator()
+    raise GenerationError(f"unknown YAADEIN_LLM_PROVIDER '{LLM_PROVIDER}' (use 'openrouter' or 'ollama')")

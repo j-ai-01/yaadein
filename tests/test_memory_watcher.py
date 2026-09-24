@@ -37,9 +37,9 @@ def test_sniffs_cwd_from_transcript_entries(tmp_path):
     path.write_text(
         "not json\n"
         + json.dumps({"type": "attachment"}) + "\n"
-        + json.dumps({"type": "user", "cwd": "/Users/jai/workplace/repo"})
+        + json.dumps({"type": "user", "cwd": "/Users/me/workplace/repo"})
     )
-    assert sniff_project_path(path) == "/Users/jai/workplace/repo"
+    assert sniff_project_path(path) == "/Users/me/workplace/repo"
 
 
 def test_sniffs_cwd_from_codex_session_meta_payload(tmp_path):
@@ -47,10 +47,10 @@ def test_sniffs_cwd_from_codex_session_meta_payload(tmp_path):
     path.write_text(
         json.dumps({
             "type": "session_meta",
-            "payload": {"cwd": "/Users/jai/workplace/yaadein"},
+            "payload": {"cwd": "/Users/me/workplace/yaadein"},
         })
     )
-    assert sniff_project_path(path) == "/Users/jai/workplace/yaadein"
+    assert sniff_project_path(path) == "/Users/me/workplace/yaadein"
 
 
 def test_sniff_returns_none_when_no_cwd(tmp_path):

@@ -1,11 +1,13 @@
 """Secret scrubbing applied to transcript text BEFORE it is ever sent to an
-LLM for distillation. Combines known-pattern matching (key/token formats)
-with a high-entropy fallback for anything pattern matching misses. Tuned
+LLM for distillation. Combines the exact values of the daemon's own secret
+environment variables, known-pattern matching (key/token formats), and a
+high-entropy fallback for anything pattern matching misses. Tuned
 deliberately toward false positives over false negatives: a secret leaking
 into an LLM prompt is worse than some harmless text getting redacted.
 """
 
 import math
+import os
 import re
 
 _PATTERNS = [
@@ -18,7 +20,24 @@ _PATTERNS = [
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]{16,}=*"), "Bearer [REDACTED]"),
     (re.compile(r"(?i)\b([\w-]*(?:api[_-]?key|token|secret|password|passwd|authorization)[\w-]*)(\s*[:=]\s*)([^\s,;]+)"),
      r"\1\2[REDACTED]"),
+    # Long hex strings (many API keys, e.g. Serper's 40-hex keys). The entropy
+    # fallback below can never catch these: hex entropy tops out at exactly 4.0.
+    # Also hides git SHAs and content hashes, which is an acceptable loss.
+    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "[REDACTED_HEX]"),
 ]
+
+# Environment variables whose values are secrets by name (API keys the daemon
+# was started with, e.g. OPENROUTER_API_KEY). A key pasted into a chat is
+# removed by exact value even when it has no recognizable shape.
+_SECRET_ENV_NAME = re.compile(r"(?i)(key|token|secret|password|passwd|credential)")
+
+
+def _environment_secrets() -> list[str]:
+    """Values of this process's secret-named environment variables, longest
+    first so a value containing another is replaced whole. Short values are
+    skipped: they'd match ordinary words."""
+    values = {value for name, value in os.environ.items() if _SECRET_ENV_NAME.search(name) and len(value) >= 12}
+    return sorted(values, key=len, reverse=True)
 
 _CANDIDATE_TOKEN = re.compile(r"\S{28,}")
 
@@ -47,9 +66,12 @@ def _looks_like_secret(token: str) -> bool:
 
 
 def redact(text: str) -> str:
-    """Scrub `text` of known secret formats (keys, tokens, bearer auth,
-    key=value credential assignments) then sweep remaining long tokens through
-    the entropy heuristic. Call this on every transcript before it reaches an LLM."""
+    """Scrub `text` of the daemon's own secret values, known secret formats
+    (keys, tokens, bearer auth, key=value credential assignments, long hex),
+    then sweep remaining long tokens through the entropy heuristic. Call this
+    on every transcript before it reaches an LLM."""
+    for value in _environment_secrets():
+        text = text.replace(value, "[REDACTED_ENV_SECRET]")
     for pattern, replacement in _PATTERNS:
         text = pattern.sub(replacement, text)
     return _CANDIDATE_TOKEN.sub(

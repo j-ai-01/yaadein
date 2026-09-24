@@ -35,9 +35,31 @@ SERVER_HOST = _env("HOST", "127.0.0.1")
 SERVER_PORT = _env_int("PORT", 8899)
 
 # ── Local models (Ollama) ─────────────────────────────────
+# Embeddings always run locally. LLM_MODEL is only used when LLM_PROVIDER is "ollama".
 OLLAMA_BASE_URL = _env("OLLAMA_URL", "http://localhost:11434")
 EMBED_MODEL = _env("EMBED_MODEL", "nomic-embed-text")
 LLM_MODEL = _env("LLM_MODEL", "gemma4")
+
+# ── Extraction LLM ────────────────────────────────────────
+# "openrouter": hosted models, nothing loaded on this machine. The default
+#   whenever an OpenRouter key is available (YAADEIN_OPENROUTER_API_KEY, or the
+#   standard OPENROUTER_API_KEY).
+# "ollama": LLM_MODEL on the local Ollama server (several GB of RAM while loaded).
+OPENROUTER_API_KEY = os.environ.get("YAADEIN_OPENROUTER_API_KEY") or os.environ.get("OPENROUTER_API_KEY", "")
+LLM_PROVIDER = _env("LLM_PROVIDER", "openrouter" if OPENROUTER_API_KEY else "ollama")
+OPENROUTER_BASE_URL = _env("OPENROUTER_URL", "https://openrouter.ai/api/v1")
+# Tried in order; OpenRouter moves to the next one when a model is down or
+# rate-limited. Picked by a side-by-side test on real transcripts: Qwen found the
+# most durable facts, Gemma 4 is the fast backup.
+OPENROUTER_MODELS = [
+    model.strip()
+    for model in _env("OPENROUTER_MODELS", "qwen/qwen3.7-flash,google/gemma-4-26b-a4b-it").split(",")
+    if model.strip()
+]
+LLM_TIMEOUT_SECONDS = _env_float("LLM_TIMEOUT", 180.0)
+# Hard monthly cap on hosted-model spend, in US dollars. Once reached, extraction
+# pauses (transcripts are retried later, nothing is lost) until the next month.
+LLM_MONTHLY_BUDGET_USD = _env_float("LLM_MONTHLY_BUDGET_USD", 2.0)
 
 # ── Memory store ──────────────────────────────────────────
 MEMORY_DIR = Path(_env("DATA_DIR", str(BASE_DIR / "memory_store")))
@@ -58,10 +80,12 @@ MEMORY_EPISODE_RECENCY_HALFLIFE_DAYS = _env_float("EPISODE_RECENCY_HALFLIFE_DAYS
 MEMORY_MAX_PER_SESSION = _env_int("MAX_PER_SESSION", 5)
 MEMORY_CONFIDENCE_FLOOR = _env_float("CONFIDENCE_FLOOR", 0.6)
 MEMORY_REINFORCE_THRESHOLD = _env_float("REINFORCE_THRESHOLD", 0.85)
-# fits gemma4's 8192-token window with room for the prompt
-# (code-heavy text runs ~3 chars/token)
+# Sized for the local gemma4's 8192-token window with room for the prompt
+# (code-heavy text runs ~3 chars/token). Hosted models can read far more; raising
+# this is paired with per-pass fact limits, so it stays until reading is reworked.
 MEMORY_TRANSCRIPT_MAX_CHARS = _env_int("TRANSCRIPT_MAX_CHARS", 16000)
 MEMORY_EXTRACT_LOG = MEMORY_DIR / ".extracted.json"
+MEMORY_LLM_SPEND_LOG = MEMORY_DIR / ".llm_spend.json"
 
 # ── Transcript watcher (near-real-time extraction) ────────
 # Every interval, re-mine transcripts modified within 2x the interval.
@@ -74,7 +98,25 @@ MEMORY_WATCH_INTERVAL_SECONDS = _env_int("WATCH_INTERVAL", 30)
 # (format — must exist in yaadein.transcript.PARSERS, else the source is
 # skipped with a warning until a parser is contributed).
 # Override the whole list with YAADEIN_WATCH_SOURCES='[{...}, ...]' (JSON).
+#
+# J.ai writes one transcript per chat session (chat-<session id>.jsonl) and per
+# agent run (run-<run id>.jsonl), so each memory's source_session names the exact
+# chat or run it came from. By default J.ai sits next to this checkout; point
+# YAADEIN_JAI_TRANSCRIPTS at its data/yaadein-sync folder if it lives elsewhere.
+JAI_TRANSCRIPTS_DIR = _env("JAI_TRANSCRIPTS", str(BASE_DIR.parent / "Assistant" / "data" / "yaadein-sync"))
 _DEFAULT_WATCH_SOURCES = [
+    {
+        "root": JAI_TRANSCRIPTS_DIR,
+        "glob": "chat-*.jsonl",
+        "harness": "jai-chat",
+        "format": "codex-jsonl",
+    },
+    {
+        "root": JAI_TRANSCRIPTS_DIR,
+        "glob": "run-*.jsonl",
+        "harness": "jai-run",
+        "format": "codex-jsonl",
+    },
     {
         "root": str(Path.home() / ".claude" / "projects"),
         "glob": "*/*.jsonl",

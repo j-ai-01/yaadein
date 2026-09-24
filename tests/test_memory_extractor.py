@@ -90,7 +90,7 @@ def test_codex_jsonl_extraction_writes_proposed_memory(tmp_path):
     transcript.write_text("\n".join([
         json.dumps({
             "type": "session_meta",
-            "payload": {"cwd": "/Users/jai/workplace/yaadein"},
+            "payload": {"cwd": "/Users/me/workplace/yaadein"},
         }),
         json.dumps({
             "type": "response_item",
@@ -365,7 +365,7 @@ def test_pass_creates_episode_with_stamped_facts(tmp_path):
     transcript = write_transcript(tmp_path, "I prefer pytest over unittest, always.")
     gen = SequencedGenerator([
         canned_json("I prefer pytest over unittest"),
-        "We discussed testing preferences. Jai prefers pytest.",
+        "We discussed testing preferences. Sam prefers pytest.",
     ])
     extractor, store, _ = make_episodic_extractor(tmp_path, gen)
     result = extractor.extract(transcript, session_id="sess-9")
@@ -521,17 +521,75 @@ def test_episode_write_failure_is_returned_and_retryable(tmp_path):
     assert retry.already_processed is False
 
 
-def test_build_extractor_wires_singleton_service_and_ollama_generator(monkeypatch):
-    """build_extractor() wires the process-wide MemoryService singleton and a
-    fresh OllamaGenerator, without requiring a real Ollama connection."""
+def test_build_extractor_wires_singleton_service_and_configured_generator(monkeypatch):
+    """build_extractor() wires the process-wide MemoryService singleton and the
+    generator build_generator() selects, without any real model connection."""
     import yaadein.extractor as extractor_module
     import yaadein.service as service_module
     import yaadein.llm as llm_module
 
     fake_service = object()
     monkeypatch.setattr(service_module, "get_memory_service", lambda: fake_service)
-    monkeypatch.setattr(llm_module, "OllamaGenerator", lambda: "fake-generator-instance")
+    monkeypatch.setattr(llm_module, "build_generator", lambda: "fake-generator-instance")
 
     built = extractor_module.build_extractor()
     assert built._service is fake_service
     assert built._generator == "fake-generator-instance"
+
+
+class LoggingGenerator(CannedGenerator):
+    """A canned generator that, like the real ones, logs which model answered and the cost."""
+
+    def __init__(self, response, model="qwen/qwen3.7-flash", cost=0.0004):
+        from yaadein.llm import CallLog
+        super().__init__(response)
+        self.calls = CallLog()
+        self._model, self._cost = model, cost
+
+    def generate(self, prompt):
+        text = super().generate(prompt)
+        self.calls.add(self._model, self._cost)
+        return text
+
+
+def audit_rows(store, action):
+    return [json.loads(detail) for (detail,) in store._conn.execute(
+        "SELECT detail FROM audit_log WHERE action = ? ORDER BY id", (action,))]
+
+
+def test_each_pass_is_audited_with_source_model_cost_and_memories(tmp_path):
+    transcript = write_transcript(tmp_path, "I prefer pytest over unittest, always.")
+    gen = LoggingGenerator(canned_json("I prefer pytest over unittest"))
+    extractor, store, _ = make_extractor(tmp_path, gen)
+    result = extractor.extract(transcript, source_harness="jai-run", session_id="run-42")
+
+    [entry] = audit_rows(store, "extract")
+    assert entry["harness"] == "jai-run" and entry["session"] == "run-42"
+    assert entry["transcript"] == str(transcript)
+    assert entry["models"] == ["qwen/qwen3.7-flash"]
+    assert entry["cost_usd"] == pytest.approx(0.0004)
+    assert entry["written"] == result.written and entry["error"] is None
+    assert entry["turns"] == [0, 1]
+
+
+def test_unusable_model_output_is_still_audited_because_it_cost_money(tmp_path):
+    transcript = write_transcript(tmp_path, "I prefer pytest over unittest, always.")
+    extractor, store, _ = make_extractor(tmp_path, LoggingGenerator("not json at all"))
+    result = extractor.extract(transcript, session_id="s1")
+    assert result.error == "unparseable LLM output"
+    [entry] = audit_rows(store, "extract")
+    assert entry["error"] == "unparseable LLM output" and entry["cost_usd"] == pytest.approx(0.0004)
+
+
+def test_call_logs_do_not_mix_across_threads():
+    from yaadein.llm import CallLog
+    log, seen = CallLog(), {}
+
+    def worker(name):
+        log.add(name)
+        seen[name] = log.take()
+
+    threads = [threading.Thread(target=worker, args=(f"model-{i}",)) for i in range(5)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+    assert all(seen[name] == [{"model": name, "cost_usd": 0.0}] for name in seen)

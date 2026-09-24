@@ -7,8 +7,11 @@ Claude Code today, repeat them to Cursor tomorrow, and again next week when
 the session resets. Yaadein is a local-first memory daemon that fixes that.
 Any MCP-speaking agent connects to it and gets one brain: facts saved from
 one agent are known to every other, and finished sessions are automatically
-mined for durable memories. Fully local — SQLite + Chroma + Ollama, nothing
-leaves your machine.
+mined for durable memories. Memories live only on your machine (SQLite +
+Chroma, with local Ollama embeddings). Mining transcripts takes an LLM: by
+default a cheap hosted model through OpenRouter, sent only redacted text and
+routed only to providers that neither store nor train on it. Or keep
+everything local with `YAADEIN_LLM_PROVIDER=ollama`.
 
 *Yaadein* is Hindi for "memories."
 
@@ -51,12 +54,26 @@ truth** — and the briefing includes "recently discussed."
 | Ollama | `ollama --version` | https://ollama.com (or `brew install ollama`) |
 | jq (for the hook) | `which jq` | `brew install jq` (preinstalled on recent macOS) |
 
-Start Ollama and pull the two models Yaadein needs:
+Start Ollama and pull the embedding model (it's small, about 0.3 GB of RAM):
 
 ```bash
 ollama serve &                  # skip if the Ollama app already runs
 ollama pull nomic-embed-text    # embeddings (semantic search)
-ollama pull gemma4              # extraction LLM (distills transcripts)
+```
+
+For the extraction LLM, either set an [OpenRouter](https://openrouter.ai) key
+(the default, nothing loaded locally, about $1 a month for heavy daily use, capped by
+`YAADEIN_LLM_MONTHLY_BUDGET_USD`):
+
+```bash
+export OPENROUTER_API_KEY=sk-or-v1-...
+```
+
+or run it locally instead (needs about 4 GB of RAM while loaded):
+
+```bash
+ollama pull gemma4
+export YAADEIN_LLM_PROVIDER=ollama
 ```
 
 Verify Ollama is answering:
@@ -235,8 +252,9 @@ curl -X POST http://127.0.0.1:8899/memory/extract \
 ```
 
 Each transcript is processed once per content-hash — re-POSTing is a no-op
-until the file changes. Failed extractions (Ollama down, unparseable LLM
-output) are **not** marked processed and can simply be retried.
+until the file changes. Failed extractions (model unavailable, monthly budget
+reached, unparseable LLM output) are **not** marked processed and are retried
+on the next pass.
 
 ### Inspecting the brain
 
@@ -248,6 +266,15 @@ sqlite3 memory_store/memories.db "SELECT content, category, status, confidence F
 
 # with receipts: evidence quote + which session taught it
 sqlite3 memory_store/memories.db "SELECT content, evidence, source_session FROM memories;"
+
+# trace one memory: which app, chat or run, and the exact quote it came from
+sqlite3 memory_store/memories.db "SELECT source_harness, source_session, evidence FROM memories WHERE id='<memory-id>';"
+
+# ...and the extraction pass behind it: transcript, turns read, model that answered, cost
+sqlite3 memory_store/memories.db "SELECT ts, detail FROM audit_log WHERE action='extract' AND detail LIKE '%<memory-id>%';"
+
+# what hosted extraction has cost, month by month
+cat memory_store/.llm_spend.json
 
 # what's still unconfirmed (auto-extracted, awaiting promotion)
 sqlite3 memory_store/memories.db "SELECT content FROM memories WHERE status='proposed';"
@@ -291,10 +318,17 @@ overridden per-run with a `YAADEIN_*` environment variable — no file edits:
 |---|---|---|
 | `YAADEIN_HOST` / `YAADEIN_PORT` | `127.0.0.1` / `8899` | where the daemon listens |
 | `YAADEIN_OLLAMA_URL` | `http://localhost:11434` | Ollama endpoint |
-| `YAADEIN_LLM_MODEL` / `YAADEIN_EMBED_MODEL` | `gemma4` / `nomic-embed-text` | extraction LLM / embedder |
+| `YAADEIN_EMBED_MODEL` | `nomic-embed-text` | embedding model (always local, via Ollama) |
+| `YAADEIN_LLM_PROVIDER` | `openrouter` if a key is set, else `ollama` | where the extraction LLM runs |
+| `OPENROUTER_API_KEY` (or `YAADEIN_OPENROUTER_API_KEY`) | none | OpenRouter key for hosted extraction |
+| `YAADEIN_OPENROUTER_MODELS` | `qwen/qwen3.7-flash,google/gemma-4-26b-a4b-it` | hosted models, tried in order |
+| `YAADEIN_LLM_MONTHLY_BUDGET_USD` | `2.0` | hard monthly cap on hosted spend; extraction pauses when reached |
+| `YAADEIN_LLM_MODEL` | `gemma4` | local extraction model when the provider is `ollama` |
+| `YAADEIN_LLM_TIMEOUT` | `180` | seconds before a model call is abandoned (and retried later) |
 | `YAADEIN_DATA_DIR` | `./memory_store` | where the brain lives |
 | `YAADEIN_WATCH_INTERVAL` | `30` | watcher sweep seconds (0 = off) |
-| `YAADEIN_WATCH_SOURCES` | Claude Code + Codex + Kiro | JSON list of watch sources (below) |
+| `YAADEIN_WATCH_SOURCES` | J.ai chats + J.ai runs + Claude Code + Codex + Kiro | JSON list of watch sources (below) |
+| `YAADEIN_JAI_TRANSCRIPTS` | `../Assistant/data/yaadein-sync` | where J.ai writes its chat and run transcripts |
 | `YAADEIN_TOP_K`, `YAADEIN_MAX_PER_SESSION`, `YAADEIN_CONFIDENCE_FLOOR`, `YAADEIN_REINFORCE_THRESHOLD`, `YAADEIN_TRANSCRIPT_MAX_CHARS` | see config.py | recall & gate tuning |
 | `YAADEIN_EPISODE_EXCERPT_MAX_CHARS` | `6000` | verbatim excerpt cap per episode |
 | `YAADEIN_EPISODE_RECENCY_WEIGHT` / `YAADEIN_EPISODE_RECENCY_HALFLIFE_DAYS` | `0.15` / `7.0` | recency bonus in conversation search |
@@ -345,9 +379,9 @@ Every module now carries purpose docstrings — this table is the index:
 | `yaadein/service.py` | The brain's API: remember/propose/recall/briefing/forget/find_similar/reinforce | store, vector_index, scopes |
 | `yaadein/mcp_tools.py` | The six MCP tool definitions + dispatch (descriptions steer agent behavior) | service, scopes |
 | `yaadein/transcript.py` | Claude Code JSONL parser + `PARSERS` registry + tail truncation | — |
-| `yaadein/redact.py` | Secret scrubbing (patterns + entropy) — runs before any LLM sees text | — |
+| `yaadein/redact.py` | Secret scrubbing (secret env values + patterns + long hex + entropy) — runs before any LLM sees text | — |
 | `yaadein/gates.py` | Hallucination defense: grounding, budget, confidence floor, batch dedupe | types, config |
-| `yaadein/llm.py` | `TextGenerator` protocol + `OllamaGenerator` | config |
+| `yaadein/llm.py` | `TextGenerator` protocol, `OpenRouterGenerator` (fallback models, retries, spend cap), `OllamaGenerator`, `build_generator()` | config |
 | `yaadein/extractor.py` | Pipeline orchestrator: hash idempotency + turn bookmark + reinforce-vs-propose | all of the above |
 | `yaadein/watcher.py` | Finds recently-active transcripts, sniffs their project cwd | — |
 | `utils/*` | Small helpers: chroma client, file hash, processed-log, ollama check | — |
@@ -380,7 +414,7 @@ POST /memory/extract ──background──► extractor.extract(path)
   0. hash check: unchanged file? → skip.  bookmark: slice turns[seen:]
   1. transcript.parse_transcript    jsonl → clean Turns (new ones only)
   2. redact.redact                  secrets never reach the LLM
-  3. llm.generate(distill prompt)   gemma proposes candidate facts
+  3. llm.generate(distill prompt)   the extraction LLM proposes candidate facts
   4. llm.generate(summary prompt)   summary (LLM call #2), skipped if no episode index
   5. gates.apply_gates              no verbatim evidence → rejected; max 5
   6. per survivor: service.find_similar ≥ 0.85?
@@ -406,7 +440,7 @@ every WATCH_INTERVAL seconds, per configured source (claude-code, codex, kiro…
 ## Development
 
 ```bash
-./venv/bin/pytest            # full suite (~85 tests), no Ollama required
+./venv/bin/pytest            # full suite (~190 tests), no Ollama, network or API key required
 ./venv/bin/pytest -m eval    # extraction-quality evals (needs live Ollama)
 ```
 
@@ -424,7 +458,9 @@ memories and measure.
 | `Address already in use` on start | A stale daemon holds the port → `lsof -nP -iTCP:8899 -sTCP:LISTEN`, kill that PID (use `-sTCP:LISTEN` — plain `lsof -ti :8899` also lists *client* connections, e.g. your browser) |
 | `database is locked` | DB Browser has unsaved edits → Write Changes or close it |
 | `memory_store/` missing | Nothing remembered yet — created on first write |
-| Extraction produced nothing | Check daemon log; likely gates rejected everything (working as designed) or Ollama was down (retryable — re-POST) |
+| Extraction produced nothing | Check daemon log; likely gates rejected everything (working as designed) or the model was unavailable (retried automatically on the next pass) |
+| Log says `monthly LLM budget ... reached` | This month's cap is spent; extraction resumes next month, or raise `YAADEIN_LLM_MONTHLY_BUDGET_USD`. Spend is in `memory_store/.llm_spend.json` |
+| Log says `no OpenRouter API key` | Set `OPENROUTER_API_KEY`, or `YAADEIN_LLM_PROVIDER=ollama` to run locally |
 | Recall feels slow | The time is Ollama's embedding call, not the databases |
 
 ## Roadmap (Plan 3)

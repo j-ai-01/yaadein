@@ -198,6 +198,12 @@ class MemoryStore:
             "SELECT * FROM audit_log ORDER BY id"
         ).fetchall()
 
+    def record_extraction(self, detail: str) -> None:
+        """Audit one extraction pass (source, model, cost, memories touched) so
+        every memory can be traced to the pass, model and transcript behind it."""
+        self._audit("extract", None, detail)
+        self._conn.commit()
+
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         self._conn.close()

@@ -178,6 +178,7 @@ class Extractor:
             return ExtractionResult()
 
         clean = redact(text)
+        self._take_calls()  # start this pass's model log clean
         try:
             raw = self._generator.generate(_DISTILL_PROMPT.format(transcript=clean))
         except Exception as e:
@@ -190,7 +191,9 @@ class Extractor:
                 "unparseable LLM output for %s (first 200 chars): %r",
                 transcript_path, raw[:200],
             )
-            return ExtractionResult(error="unparseable LLM output")
+            result = ExtractionResult(error="unparseable LLM output")
+            self._audit_pass(transcript_path, source_harness, session_id, bookmark, len(turns), result)
+            return result
 
         summary = None
         if self._service.has_episode_index:
@@ -254,8 +257,37 @@ class Extractor:
                 result.error = f"episode write failed: {e}"
                 return result   # not marked processed — retryable (R9.2, D5 corner)
 
+        self._audit_pass(transcript_path, source_harness, session_id, bookmark, len(turns), result)
         self._mark_processed(processed, transcript_path, transcript_hash, len(turns))
         return result
+
+    def _take_calls(self) -> list:
+        """The generator's model calls since the last take (empty for generators
+        that don't keep a call log, e.g. test fakes)."""
+        calls = getattr(self._generator, "calls", None)
+        return calls.take() if calls is not None else []
+
+    def _audit_pass(self, transcript_path, source_harness, session_id, turn_start, turn_end, result) -> None:
+        """Record which transcript turns were read, which model(s) answered, the
+        cost, and which memories came out, so any memory can be traced back to
+        the exact pass, model and source that produced it."""
+        calls = self._take_calls()
+        try:
+            self._service.record_extraction({
+                "transcript": str(transcript_path),
+                "harness": source_harness,
+                "session": session_id,
+                "turns": [turn_start, turn_end],
+                "models": [call["model"] for call in calls],
+                "cost_usd": round(sum(call["cost_usd"] for call in calls), 6),
+                "written": result.written,
+                "reinforced": result.reinforced,
+                "gated_out": result.skipped,
+                "episode": result.episode_id,
+                "error": result.error,
+            })
+        except Exception:
+            logger.exception("could not audit extraction pass for %s", transcript_path)
 
     def _mark_processed(
         self, processed: dict, path: Path, transcript_hash: str, turns_seen: int
@@ -270,13 +302,14 @@ class Extractor:
 
 def build_extractor() -> "Extractor":
     """Construct a production Extractor wired to the singleton MemoryService
-    and a fresh OllamaGenerator, using config.MEMORY_EXTRACT_LOG for bookkeeping."""
+    and the configured generator (see llm.build_generator), using
+    config.MEMORY_EXTRACT_LOG for bookkeeping."""
     from config import MEMORY_EXTRACT_LOG
-    from yaadein.llm import OllamaGenerator
+    from yaadein.llm import build_generator
     from yaadein.service import get_memory_service
 
     return Extractor(
         service=get_memory_service(),
-        generator=OllamaGenerator(),
+        generator=build_generator(),
         extract_log=MEMORY_EXTRACT_LOG,
     )

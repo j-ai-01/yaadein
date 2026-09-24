@@ -37,7 +37,7 @@ def test_redacts_long_high_entropy_tokens():
 
 
 def test_leaves_normal_prose_and_paths_alone():
-    text = "The user prefers pytest; config lives in /Users/jai/workplace/rag-pipeline/config.py"
+    text = "The user prefers pytest; config lives in /Users/me/workplace/rag-pipeline/config.py"
     assert redact(text) == text
 
 
@@ -62,3 +62,23 @@ def test_comma_joined_pairs_redacted_independently():
     assert "hunter2" not in out
     assert "abc123xyz" not in out
     assert "api_key" in out  # second label survives
+
+
+def test_redacts_hex_keys_the_entropy_check_cannot_see():
+    # Hex entropy tops out at exactly 4.0, so only the explicit pattern catches these (e.g. Serper keys).
+    key = "3f9a0c1e5b7d2a4c6e8f0a1b3c5d7e9f1a2b3c4d"
+    out = redact(f"API key for serper {key} thanks")
+    assert key not in out
+    assert "thanks" in out
+
+
+def test_leaves_short_hex_like_commit_ids_alone():
+    assert "abc1234" in redact("fixed in commit abc1234")
+
+
+def test_redacts_exact_values_of_secret_environment_variables(monkeypatch):
+    monkeypatch.setenv("SOME_SERVICE_API_KEY", "plain-looking-secret-2026")
+    monkeypatch.setenv("SOME_SERVICE_URL", "http://localhost:9999/not-secret")
+    out = redact("I pasted plain-looking-secret-2026 by mistake; server at http://localhost:9999/not-secret")
+    assert "plain-looking-secret-2026" not in out
+    assert "http://localhost:9999/not-secret" in out, "non-secret variables are left alone"

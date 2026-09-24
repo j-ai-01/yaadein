@@ -8,6 +8,7 @@ hybrid ranking (semantic similarity from Chroma plus a keyword-overlap bonus,
 since embeddings alone under-rank exact-term matches).
 """
 
+import json
 from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
@@ -43,6 +44,10 @@ class MemoryService:
     @property
     def has_episode_index(self) -> bool:
         return self._episode_index is not None
+
+    def record_extraction(self, detail: dict) -> None:
+        """Write one extraction pass to the audit log (see Extractor.extract)."""
+        self._store.record_extraction(json.dumps(detail, ensure_ascii=False, sort_keys=True))
 
     def remember(
         self,
