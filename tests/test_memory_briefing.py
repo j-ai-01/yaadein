@@ -111,9 +111,9 @@ def test_briefing_carries_the_latest_profile_page_without_citations(tmp_path):
     assert service.briefing()["about_user"] is None
     service.save_profile({
         "id": "prof_1", "created_at": "2026-09-25T10:00:00+00:00",
-        "content": "## Goals\n- Land an Acme SWE III role [3, 7]\n- Buy example.md [12]",
+        "content": "## Goals\n- Land an Acme SWE III role [3, 7]\n- Buy example.md [12].",
         "sources": {"3": "m3"}, "memory_count": 3, "audit_mark": 1,
     })
     about = service.briefing()["about_user"]
     assert about == {"built_at": "2026-09-25T10:00:00+00:00",
-                     "text": "## Goals\n- Land an Acme SWE III role\n- Buy example.md"}
+                     "text": "## Goals\n- Land an Acme SWE III role\n- Buy example.md."}

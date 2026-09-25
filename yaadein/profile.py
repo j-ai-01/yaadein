@@ -105,7 +105,7 @@ def citations(page: str, ordered: List[Memory]) -> tuple:
 
 def plain(page: str) -> str:
     """The page without its [n] citations, for agents that read it as context."""
-    return re.sub(r"[ \t]+\n", "\n", _CITATION.sub("", page)).replace("  ", " ").strip()
+    return re.sub(r"[ \t]*" + _CITATION.pattern, "", page).strip()
 
 
 def is_due(latest: Optional[dict], last_change: int, now: datetime) -> bool:
