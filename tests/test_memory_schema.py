@@ -44,7 +44,7 @@ def test_category_check_constraint_rejects_bad_value(tmp_path):
     conn.close()
 
 
-def test_v3_keeps_every_existing_memory_and_accepts_goals(tmp_path):
+def test_upgrade_keeps_every_existing_memory_and_accepts_goals(tmp_path):
     conn = connect(tmp_path / "memories.db")
     conn.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
     for migration in MIGRATIONS[:2]:
@@ -61,8 +61,8 @@ def test_v3_keeps_every_existing_memory_and_accepts_goals(tmp_path):
 
     migrate(conn)
 
-    assert schema_version(conn) == 3
-    assert [dict(row) for row in conn.execute("SELECT * FROM memories")] == [before]
+    assert schema_version(conn) == len(MIGRATIONS)
+    assert [dict(row) for row in conn.execute("SELECT * FROM memories")] == [{**before, "said_by": None}]
     conn.execute(
         "INSERT INTO memories (id, content, category, scope_type, scope_key, created_at) "
         "VALUES ('m2', 'Land an Acme SWE III offer', 'goal', 'user', '*', '2026-09-25T00:00:00')"

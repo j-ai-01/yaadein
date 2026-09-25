@@ -213,7 +213,10 @@ current project's; other projects' memories stay invisible.
 ### What auto-extraction keeps (and rejects)
 
 Kept: preferences, **goals** (what you're working toward, with deadlines or
-budgets), decisions **with reasons**, environment facts, gotchas.
+budgets), decisions **with reasons**, environment facts, gotchas. Each one
+records **who said it** (`said_by`): `user` when you said it or explicitly
+agreed, `assistant` when only the AI suggested it. If you later say what the
+AI had suggested, the memory becomes yours.
 Rejected: session-local trivia, anything derivable from the code, vague
 observations, anything whose evidence quote isn't in the transcript word for
 word (hallucination guard; case, punctuation and Markdown are ignored, and a
@@ -236,20 +239,20 @@ every window, so a failure resumes at the window that failed.
 bearer tokens, private-key blocks, `password=`/`api_key=`-style assignments,
 high-entropy strings) *before* the LLM ever sees the text.
 
-### Near-real-time extraction (the watcher)
+### Background extraction (the watcher)
 
-You don't have to wait for a session to end. Every 30 seconds
-(`MEMORY_WATCH_INTERVAL_SECONDS` in config.py; 0 disables, raise it to
-lighten the load on your machine) the daemon sweeps `~/.claude/projects/`
-for transcripts modified within the last minute and re-mines them. This is safe by construction: unchanged transcripts are
-skipped by content hash, and facts the LLM re-derives *reinforce* the
-existing memory instead of duplicating it. So during a long working session
-your memories stay at most ~5 minutes behind the conversation — and the
-SessionEnd hook still provides the immediate final pass at close.
+You don't have to wait for a session to end. Every 30 seconds the daemon
+looks at the transcripts changed in the last 7 days (so nothing is lost while
+the Mac sleeps) and reads one **once it has been quiet for 10 minutes**: a
+whole exchange at a time, with its context, instead of a few lines as they
+arrive. A session that never pauses is still read at least hourly. The check
+compares each file's size and modified time with its last complete read, so
+idle transcripts cost nothing; a failed read is retried after an hour, so a
+stubborn failure can't burn the budget. The SessionEnd hook still gives the
+immediate final pass at close.
 
-Deliberately **not** per-message: mid-thought extraction memorizes ideas you
-were about to discard, and keeps the LLM running constantly. Minutes-fresh
-is the sweet spot; end-of-session is the safety net.
+Tuning (config.py / env): `YAADEIN_WATCH_INTERVAL` (0 disables),
+`YAADEIN_WATCH_QUIET`, `YAADEIN_WATCH_MAX_WAIT`, `YAADEIN_WATCH_LOOKBACK`.
 
 ### Manual extraction
 
@@ -268,6 +271,14 @@ Each transcript is processed once per content-hash — re-POSTing is a no-op
 until the file changes. Failed extractions (model unavailable, monthly budget
 reached, unparseable LLM output) are **not** marked processed and are retried
 on the next pass.
+
+**Goals from older conversations.** Conversations read before goals existed
+can be searched again for goals only (no new episodes, bookmarks untouched;
+each transcript once per content, so a re-run only costs what changed):
+
+```bash
+curl -X POST 'http://127.0.0.1:8899/memory/goals/backfill?days=365'
+```
 
 ### Inspecting the brain
 
@@ -343,6 +354,7 @@ overridden per-run with a `YAADEIN_*` environment variable — no file edits:
 | `YAADEIN_LLM_TIMEOUT` | `180` | seconds before a model call is abandoned (and retried later) |
 | `YAADEIN_DATA_DIR` | `./memory_store` | where the brain lives |
 | `YAADEIN_WATCH_INTERVAL` | `30` | watcher sweep seconds (0 = off) |
+| `YAADEIN_WATCH_QUIET`, `YAADEIN_WATCH_MAX_WAIT`, `YAADEIN_WATCH_LOOKBACK` | `600`, `3600`, 7 days | read after this long quiet; at most this long a wait; how far back to look |
 | `YAADEIN_WATCH_SOURCES` | J.ai chats + J.ai runs + Claude Code + Codex + Kiro | JSON list of watch sources (below) |
 | `YAADEIN_JAI_TRANSCRIPTS` | `../Assistant/data/yaadein-sync` | where J.ai writes its chat and run transcripts |
 | `YAADEIN_TOP_K`, `YAADEIN_MAX_PER_SESSION`, `YAADEIN_CONFIDENCE_FLOOR`, `YAADEIN_REINFORCE_THRESHOLD`, `YAADEIN_TRANSCRIPT_MAX_CHARS` | see config.py | recall & gate tuning |
@@ -450,15 +462,17 @@ POST /memory/extract ──background──► extractor.extract(path)
 ```
 every WATCH_INTERVAL seconds, per configured source (claude-code, codex, kiro…):
   format has a parser? ── no → skipped with a warning at startup
-  watcher.find_recent_transcripts(root, glob)   modified in last 2×interval
+  watcher.find_recent_transcripts(root, glob)   modified in the lookback (7 days)
+  watcher.ReadingSchedule.due(...)              changed since last read (size+mtime)
+                                                and quiet 10 min, or waited 1 h
   watcher.sniff_project_path(transcript)        cwd from the file's own entries
-  └► Flow 3 for each — cheap when nothing changed (hash short-circuits)
+  └► Flow 3 for each; a failure backs off for an hour
 ```
 
 ## Development
 
 ```bash
-./venv/bin/pytest            # full suite (~190 tests), no Ollama, network or API key required
+./venv/bin/pytest            # full suite (~220 tests), no Ollama, network or API key required; never touches memory_store/
 ./venv/bin/pytest -m eval    # extraction-quality evals (needs live Ollama)
 ```
 

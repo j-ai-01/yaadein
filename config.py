@@ -89,13 +89,21 @@ MEMORY_REINFORCE_THRESHOLD = _env_float("REINFORCE_THRESHOLD", 0.85)
 # runs ~3 chars/token), and keeps each hosted call small enough to read closely.
 MEMORY_TRANSCRIPT_MAX_CHARS = _env_int("TRANSCRIPT_MAX_CHARS", 16000)
 MEMORY_EXTRACT_LOG = MEMORY_DIR / ".extracted.json"
+# Transcripts already searched for goals (path -> content hash), see POST /memory/goals/backfill.
+MEMORY_GOALS_LOG = MEMORY_DIR / ".goals_backfill.json"
 MEMORY_LLM_SPEND_LOG = MEMORY_DIR / ".llm_spend.json"
 
-# ── Transcript watcher (near-real-time extraction) ────────
-# Every interval, re-mine transcripts modified within 2x the interval.
-# Safe to re-run: unchanged files are hash-skipped, known facts reinforce.
-# Set YAADEIN_WATCH_INTERVAL=0 to disable the watcher entirely.
+# ── Transcript watcher ────────────────────────────────────
+# Every WATCH_INTERVAL seconds, look at transcripts changed in the last
+# WATCH_LOOKBACK seconds (7 days, so nothing is lost while the Mac sleeps) and
+# read one once it has been quiet for WATCH_QUIET seconds: a whole exchange at
+# a time, with its context. A session that never pauses is still read once its
+# unread text has waited WATCH_MAX_WAIT seconds; a failed read retries after
+# the same wait. Set YAADEIN_WATCH_INTERVAL=0 to disable the watcher entirely.
 MEMORY_WATCH_INTERVAL_SECONDS = _env_int("WATCH_INTERVAL", 30)
+MEMORY_WATCH_LOOKBACK_SECONDS = _env_int("WATCH_LOOKBACK", 7 * 24 * 3600)
+MEMORY_WATCH_QUIET_SECONDS = _env_int("WATCH_QUIET", 600)
+MEMORY_WATCH_MAX_WAIT_SECONDS = _env_int("WATCH_MAX_WAIT", 3600)
 
 # Each source: where a harness keeps transcripts, how to find them (glob),
 # what to label memories with (harness), and which parser understands them

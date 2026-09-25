@@ -678,3 +678,85 @@ def test_goals_are_extracted_as_their_own_category(tmp_path):
     extractor, store, _ = make_extractor(tmp_path, CannedGenerator(response))
     [memory_id] = extractor.extract(transcript).written
     assert store.get(memory_id).category == "goal"
+
+
+def test_complete_read_records_size_and_mtime_for_the_watcher(tmp_path):
+    transcript = write_transcript(tmp_path, "I prefer pytest over unittest, always.")
+    extractor, _, _ = make_extractor(tmp_path, CannedGenerator("[]"))
+    extractor.extract(transcript)
+    record = json.loads((tmp_path / ".extracted.json").read_text())[str(transcript)]
+    stat = transcript.stat()
+    assert (record["size"], record["mtime"]) == (stat.st_size, stat.st_mtime)
+
+
+def test_hash_match_backfills_size_and_mtime_on_old_records(tmp_path):
+    from utils.file_hash import file_hash
+    from utils.ingest_tracker import save_ingested
+
+    transcript = write_transcript(tmp_path, "I prefer pytest over unittest, always.")
+    log = tmp_path / ".extracted.json"
+    save_ingested({str(transcript): {"hash": file_hash(transcript), "turns": 1}}, log)
+    extractor, _, _ = make_extractor(tmp_path, CannedGenerator("[]"))
+    assert extractor.extract(transcript).already_processed is True
+    record = json.loads(log.read_text())[str(transcript)]
+    assert record["size"] == transcript.stat().st_size and record["turns"] == 1
+
+
+def said_by_response(said_by):
+    return json.dumps([{
+        "content": "User prefers pytest over unittest", "category": "preference",
+        "scope": "user", "said_by": said_by, "confidence": 0.9,
+        "evidence_quote": "I prefer pytest over unittest",
+    }])
+
+
+def test_who_said_it_is_stored_and_unknown_values_are_dropped():
+    [assistant] = _parse_candidates(said_by_response("assistant"))
+    [unknown] = _parse_candidates(said_by_response("the room"))
+    assert assistant.said_by == "assistant" and unknown.said_by is None
+
+
+def test_ai_suggestion_becomes_the_users_once_they_say_it(tmp_path):
+    transcript = write_transcript(tmp_path, "I prefer pytest over unittest, always.")
+    extractor, store, _ = make_extractor(tmp_path, CannedGenerator(said_by_response("assistant")))
+    [memory_id] = extractor.extract(transcript).written
+    assert store.get(memory_id).said_by == "assistant"
+
+    store.reinforce(memory_id, "s2", said_by="assistant")
+    assert store.get(memory_id).said_by == "assistant"
+    store.reinforce(memory_id, "s3", said_by="user")
+    assert store.get(memory_id).said_by == "user"
+    store.reinforce(memory_id, "s4", said_by="assistant")
+    assert store.get(memory_id).said_by == "user", "never downgraded"
+
+
+def test_goal_pass_saves_only_goals_and_leaves_reading_state_alone(tmp_path):
+    transcript = write_transcript(tmp_path, "I want to land an Acme SWE III role. I prefer pytest over unittest.")
+    response = json.dumps([
+        {"content": "User wants to land an Acme SWE III role", "category": "goal", "scope": "user",
+         "said_by": "user", "confidence": 0.9, "evidence_quote": "I want to land an Acme SWE III role"},
+        {"content": "User prefers pytest over unittest", "category": "preference", "scope": "user",
+         "said_by": "user", "confidence": 0.9, "evidence_quote": "I prefer pytest over unittest"},
+    ])
+    gen = SequencedGenerator([response])  # one call: no summary, no episode
+    extractor, store, _ = make_episodic_extractor(tmp_path, gen)
+
+    result = extractor.find_goals(transcript, "claude-code", session_id="s1")
+
+    assert result.error is None
+    [goal] = [store.get(i) for i in result.written]
+    assert (goal.category, goal.said_by, goal.source_session) == ("goal", "user", "s1")
+    assert store.list_episodes() == []
+    assert not (tmp_path / ".extracted.json").exists(), "bookmark untouched"
+    [entry] = audit_rows(store, "extract")
+    assert entry["pass"] == "goals"
+    assert entry["rejected"] == [
+        {"content": "User prefers pytest over unittest", "category": "preference", "reason": "not a goal"}
+    ]
+
+
+def test_goal_pass_failure_is_returned(tmp_path):
+    transcript = write_transcript(tmp_path, "I want to land an Acme SWE III role.")
+    extractor, store, _ = make_extractor(tmp_path, SequencedGenerator([]))
+    assert extractor.find_goals(transcript, "claude-code").error is not None
+    assert store.list() == []

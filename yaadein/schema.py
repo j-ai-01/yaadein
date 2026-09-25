@@ -111,6 +111,12 @@ MIGRATIONS = [
     CREATE INDEX idx_memories_episode ON memories (episode_id);
     COMMIT;
     """,
+    # v4: who said it: 'user' (said or explicitly agreed to it) or 'assistant'
+    # (only the AI said it). NULL for memories saved before this was recorded.
+    """
+    ALTER TABLE memories ADD COLUMN said_by TEXT
+        CHECK (said_by IN ('user', 'assistant'));
+    """,
 ]
 
 

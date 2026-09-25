@@ -28,6 +28,7 @@ class Memory:
     superseded_by: Optional[str] = None
     conflict_with: Optional[str] = None
     episode_id: Optional[str] = None
+    said_by: Optional[str] = None  # "user" | "assistant" | None (not recorded)
 
     def to_dict(self) -> dict:
         """Serialize to a plain dict for JSON responses."""
@@ -65,3 +66,4 @@ class Candidate:
     scope: str  # "user" | "project"
     confidence: float
     evidence_quote: str
+    said_by: Optional[str] = None  # "user" | "assistant"

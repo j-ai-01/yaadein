@@ -17,7 +17,7 @@ _COLUMNS = [
     "id", "content", "category", "scope_type", "scope_key", "status",
     "confidence", "source_harness", "source_session", "evidence",
     "created_at", "last_retrieved", "times_retrieved", "times_used",
-    "superseded_by", "conflict_with", "episode_id",
+    "superseded_by", "conflict_with", "episode_id", "said_by",
 ]
 
 _EPISODE_COLUMNS = [
@@ -114,12 +114,16 @@ class MemoryStore:
         self._audit(f"status:{status}", memory_id, None)
         self._conn.commit()
 
-    def reinforce(self, memory_id: str, source_session: Optional[str] = None) -> None:
+    def reinforce(
+        self, memory_id: str, source_session: Optional[str] = None, said_by: Optional[str] = None
+    ) -> None:
         """Nudge confidence up (capped at 1.0) when a near-duplicate fact
-        reappears, instead of writing a second memory."""
+        reappears, instead of writing a second memory. If the user now says
+        what only the AI had said, it becomes the user's."""
         self._conn.execute(
-            "UPDATE memories SET confidence = MIN(1.0, confidence + 0.1) WHERE id = ?",
-            (memory_id,),
+            "UPDATE memories SET confidence = MIN(1.0, confidence + 0.1),"
+            " said_by = CASE WHEN ? = 'user' THEN 'user' ELSE said_by END WHERE id = ?",
+            (said_by, memory_id),
         )
         self._audit("reinforce", memory_id, source_session)
         self._conn.commit()

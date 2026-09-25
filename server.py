@@ -7,6 +7,8 @@ import asyncio
 import json
 import logging
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,7 +23,12 @@ from mcp.server.sse import SseServerTransport
 from pydantic import BaseModel
 
 from config import (
+    MEMORY_EXTRACT_LOG,
+    MEMORY_GOALS_LOG,
     MEMORY_WATCH_INTERVAL_SECONDS,
+    MEMORY_WATCH_LOOKBACK_SECONDS,
+    MEMORY_WATCH_MAX_WAIT_SECONDS,
+    MEMORY_WATCH_QUIET_SECONDS,
     MEMORY_WATCH_SOURCES,
     SERVER_HOST,
     SERVER_PORT,
@@ -29,14 +36,17 @@ from config import (
 from yaadein.mcp_tools import handle_memory_tool, is_memory_tool, memory_tool_definitions
 from yaadein.service import get_memory_service
 from yaadein.transcript import get_parser
-from yaadein.watcher import find_recent_transcripts, sniff_project_path
+from yaadein.watcher import ReadingSchedule, find_recent_transcripts, sniff_project_path
+from utils.file_hash import file_hash
+from utils.ingest_tracker import load_ingested, save_ingested
 
 app = FastAPI(title="Yaadein")
 
 
 @app.on_event("startup")
 async def start_transcript_watcher():
-    """Near-real-time extraction: periodically re-mine active transcripts.
+    """Background extraction: read each transcript once it goes quiet (see
+    watcher.ReadingSchedule), looking back far enough to survive sleep.
 
     Safe because extraction is idempotent per content hash and near-duplicate
     facts reinforce instead of duplicating. Complements the SessionEnd hook,
@@ -56,31 +66,41 @@ async def start_transcript_watcher():
             continue
         active_sources.append(source)
     log.info(
-        "transcript watcher: every %ss, sources: %s",
-        MEMORY_WATCH_INTERVAL_SECONDS,
+        "transcript watcher: every %ss, reading after %ss quiet (at most %ss wait), sources: %s",
+        MEMORY_WATCH_INTERVAL_SECONDS, MEMORY_WATCH_QUIET_SECONDS, MEMORY_WATCH_MAX_WAIT_SECONDS,
         ", ".join(s["harness"] for s in active_sources) or "none",
     )
     if not active_sources:
         return
 
+    schedule = ReadingSchedule(MEMORY_WATCH_QUIET_SECONDS, MEMORY_WATCH_MAX_WAIT_SECONDS)
+
     async def watch_loop():
         while True:
             await asyncio.sleep(MEMORY_WATCH_INTERVAL_SECONDS)
+            try:
+                extract_log = load_ingested(MEMORY_EXTRACT_LOG)
+            except Exception:
+                log.exception("watcher could not read the extract log")
+                continue
             for source in active_sources:
                 try:
-                    candidates = find_recent_transcripts(
+                    recent = find_recent_transcripts(
                         Path(source["root"]),
-                        MEMORY_WATCH_INTERVAL_SECONDS * 2,
+                        MEMORY_WATCH_LOOKBACK_SECONDS,
                         glob=source["glob"],
                     )
-                    for transcript in candidates:
-                        await asyncio.to_thread(
+                    for transcript in schedule.due(recent, extract_log, time.time()):
+                        result = await asyncio.to_thread(
                             _run_extraction,
                             str(transcript),
                             sniff_project_path(transcript),
                             transcript.stem,
                             source["harness"],
                             source["format"],
+                        )
+                        schedule.finished(
+                            transcript, result is not None and not result.error, time.time()
                         )
                 except Exception:
                     log.exception(
@@ -112,8 +132,9 @@ def _run_extraction(
     session_id: Optional[str],
     harness: str,
     transcript_format: str = "claude-jsonl",
-) -> None:
-    """Run the extraction pipeline for one transcript and log the outcome.
+):
+    """Run the extraction pipeline for one transcript, log the outcome and
+    return its ExtractionResult (None if it raised).
 
     Meant to be invoked off the request path (background task or watcher loop);
     swallows and logs all exceptions so a bad transcript never crashes the caller.
@@ -135,8 +156,62 @@ def _run_extraction(
             "extraction for %s: %d written, %d reinforced, error=%s",
             transcript_path, len(result.written), len(result.reinforced), result.error,
         )
+        return result
     except Exception:
         log.exception("memory extraction failed for %s", transcript_path)
+        return None
+
+
+_goal_backfill = threading.Lock()
+
+
+def _run_goal_backfill(days: int) -> None:
+    """Search every watched transcript changed in the last `days` days for
+    goals (Extractor.find_goals), one at a time. Transcripts already searched
+    at their current content are skipped, so a re-run only costs what changed;
+    failures are logged and audited, and retried by the next run."""
+    from yaadein.extractor import build_extractor
+
+    log = logging.getLogger(__name__)
+    if not _goal_backfill.acquire(blocking=False):
+        log.warning("goal backfill already running; request ignored")
+        return
+    try:
+        extractor = build_extractor()
+        done = load_ingested(MEMORY_GOALS_LOG)
+        written = searched = failed = 0
+        for source in MEMORY_WATCH_SOURCES:
+            if get_parser(source["format"]) is None:
+                continue
+            for path in find_recent_transcripts(Path(source["root"]), days * 86400, glob=source["glob"]):
+                digest = file_hash(path)
+                if done.get(str(path)) == digest:
+                    continue
+                result = extractor.find_goals(
+                    path, source["harness"], sniff_project_path(path), path.stem, source["format"],
+                )
+                searched += 1
+                written += len(result.written)
+                if result.error:
+                    failed += 1
+                    log.warning("goal backfill failed for %s: %s", path, result.error)
+                    continue
+                done[str(path)] = digest
+                save_ingested(done, MEMORY_GOALS_LOG)
+        log.info("goal backfill done: %d transcripts searched, %d goals saved, %d failed", searched, written, failed)
+    except Exception:
+        log.exception("goal backfill stopped")
+    finally:
+        _goal_backfill.release()
+
+
+@app.post("/memory/goals/backfill")
+async def memory_goals_backfill(background_tasks: BackgroundTasks, days: int = 365):
+    """Queue a search for goals across transcripts changed in the last `days`
+    days (for conversations read before goals were remembered). Returns at
+    once; progress is in the log and every pass in the audit log."""
+    background_tasks.add_task(_run_goal_backfill, days)
+    return {"status": "queued", "days": days}
 
 
 @app.post("/memory/extract")

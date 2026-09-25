@@ -86,16 +86,17 @@ class MemoryService:
         source_harness: Optional[str] = None,
         source_session: Optional[str] = None,
         episode_id: Optional[str] = None,
+        said_by: Optional[str] = None,
     ) -> Memory:
         """Save a fact from the extraction pipeline as `proposed` (unconfirmed),
-        carrying its confidence and evidence quote for later review. Same
-        index/store rollback contract as `remember`."""
+        carrying its confidence, evidence quote and who said it for later
+        review. Same index/store rollback contract as `remember`."""
         memory = Memory(
             id="", content=content, category=category,
             scope_type=scope_type, scope_key=scope_key,
             status="proposed", confidence=confidence, evidence=evidence,
             source_harness=source_harness, source_session=source_session,
-            episode_id=episode_id,
+            episode_id=episode_id, said_by=said_by,
         )
         saved = self._store.add(memory)
         try:
@@ -206,10 +207,12 @@ class MemoryService:
         detail["fact_ids"] = self._store.fact_ids_for_episode(episode_id)
         return detail
 
-    def reinforce(self, memory_id: str, source_session: Optional[str] = None) -> None:
+    def reinforce(
+        self, memory_id: str, source_session: Optional[str] = None, said_by: Optional[str] = None
+    ) -> None:
         """Bump an existing memory's confidence instead of writing a duplicate;
         thin pass-through to the store, kept here so callers only ever talk to MemoryService."""
-        self._store.reinforce(memory_id, source_session)
+        self._store.reinforce(memory_id, source_session, said_by)
 
     def recall(
         self,

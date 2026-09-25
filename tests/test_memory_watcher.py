@@ -80,3 +80,56 @@ def test_sniff_returns_none_on_os_error(tmp_path):
     """sniff_project_path returns None (instead of raising) if the file can't be opened."""
     missing = tmp_path / "does_not_exist.jsonl"
     assert sniff_project_path(missing) is None
+
+
+from yaadein.watcher import ReadingSchedule
+
+
+def touched(path, text, mtime):
+    path.write_text(text)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def read_record(path):
+    stat = path.stat()
+    return {str(path): {"hash": "h", "turns": 1, "size": stat.st_size, "mtime": stat.st_mtime}}
+
+
+def test_reads_a_transcript_once_it_goes_quiet(tmp_path):
+    now = 1_000_000.0
+    schedule = ReadingSchedule(quiet=600, max_wait=3600)
+    busy = touched(tmp_path / "busy.jsonl", "x", now - 30)
+    quiet = touched(tmp_path / "quiet.jsonl", "x", now - 900)
+    assert schedule.due([busy, quiet], {}, now) == [quiet]
+
+
+def test_already_read_transcript_is_skipped_without_hashing(tmp_path):
+    now = 1_000_000.0
+    path = touched(tmp_path / "s.jsonl", "x", now - 900)
+    schedule = ReadingSchedule(quiet=600, max_wait=3600)
+    assert schedule.due([path], read_record(path), now) == []
+    touched(path, "xy", now - 700)  # grew since the read
+    assert schedule.due([path], {**read_record(path), str(path): {"hash": "h", "size": 1, "mtime": now - 900}}, now) == [path]
+
+
+def test_session_that_never_pauses_is_read_after_max_wait(tmp_path):
+    now = 1_000_000.0
+    path = touched(tmp_path / "s.jsonl", "x", now - 5)
+    schedule = ReadingSchedule(quiet=600, max_wait=3600)
+    assert schedule.due([path], {}, now) == []  # first seen now
+    touched(path, "xy", now + 3595)
+    assert schedule.due([path], {}, now + 3600) == [path]
+    schedule.finished(path, ok=True, now=now + 3600)
+    touched(path, "xyz", now + 3605)
+    assert schedule.due([path], {}, now + 3610) == [], "the wait restarts after a read"
+
+
+def test_failed_read_backs_off_instead_of_retrying_every_tick(tmp_path):
+    now = 1_000_000.0
+    path = touched(tmp_path / "s.jsonl", "x", now - 900)
+    schedule = ReadingSchedule(quiet=600, max_wait=3600)
+    assert schedule.due([path], {}, now) == [path]
+    schedule.finished(path, ok=False, now=now)
+    assert schedule.due([path], {}, now + 30) == []
+    assert schedule.due([path], {}, now + 3600) == [path]

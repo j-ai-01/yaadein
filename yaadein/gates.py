@@ -20,30 +20,47 @@ _WORD = re.compile(r"[^\W_]+")
 _LINK_TARGET = re.compile(r"\]\([^)\s]*\)")  # the "(url)" of a Markdown [text](url)
 
 
-def _words(text: str) -> str:
-    """The text's words, lowercased and single-spaced: grounding and dedup
-    ignore case, whitespace, punctuation and Markdown (`code`, **bold**, links)."""
-    return " ".join(_WORD.findall(_LINK_TARGET.sub(" ", text.lower())))
+def _words(text: str) -> List[str]:
+    """The text's words, lowercased: grounding and dedup ignore case,
+    whitespace, punctuation and Markdown (`code`, **bold**, links)."""
+    return _WORD.findall(_LINK_TARGET.sub(" ", text.lower()))
 
 
-def _grounded(quote: str, transcript_words: str) -> bool:
-    """Whether the evidence quote appears word for word in the transcript. A
-    quote the model shortened with "..." counts when every piece appears, in
-    order, so a real quote is never mistaken for an invented one."""
+def _find(piece: List[str], words: List[str], start: int) -> Optional[int]:
+    """Index just past the first place, at or after `start`, where every word
+    of `piece` appears in order within a span at most one word per ten longer:
+    the model may drop a stray word when quoting (a typo it tidied, a code
+    block's label) but never change or add one. None when it isn't there."""
+    slack = len(piece) // 10
+    for i in range(start, len(words)):
+        if words[i] != piece[0]:
+            continue
+        j, k, limit = i, 0, min(len(words), i + len(piece) + slack)
+        while j < limit and k < len(piece):
+            if words[j] == piece[k]:
+                k += 1
+            j += 1
+        if k == len(piece):
+            return j
+    return None
+
+
+def _grounded(quote: str, transcript_words: List[str]) -> bool:
+    """Whether the evidence quote appears in the transcript word for word (see
+    _find). A quote the model shortened with "..." counts when every piece
+    appears, in order, so a real quote is never mistaken for an invented one."""
     pieces = [piece for piece in map(_words, _ELLIPSIS.split(quote)) if piece]
     if not pieces:
         return False
-    haystack = f" {transcript_words} "
     position = 0
     for piece in pieces:
-        found = haystack.find(f" {piece} ", position)
-        if found == -1:
+        position = _find(piece, transcript_words, position)
+        if position is None:
             return False
-        position = found + len(piece) + 1
     return True
 
 
-def _rejection(candidate: Candidate, transcript_words: str) -> Optional[str]:
+def _rejection(candidate: Candidate, transcript_words: List[str]) -> Optional[str]:
     """The first gate this candidate fails, or None when it passes them all."""
     if candidate.category not in VALID_CATEGORIES:
         return "category"
@@ -70,7 +87,7 @@ def apply_gates(
     for candidate in candidates:
         reason = _rejection(candidate, transcript_words)
         if reason is None:
-            key = _words(candidate.content)
+            key = " ".join(_words(candidate.content))
             if key in seen:
                 reason = "duplicate"
             seen.add(key)
