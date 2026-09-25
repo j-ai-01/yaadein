@@ -97,3 +97,15 @@ def test_profiles_table_exists_after_migration(tmp_path):
     migrate(conn)
     assert schema_version(conn) == len(MIGRATIONS)
     assert conn.execute("SELECT count(*) FROM profiles").fetchone()[0] == 0
+
+
+def test_notes_the_person_confirmed_are_marked_as_theirs(tmp_path):
+    service, _ = make_service(tmp_path)
+    service.remember("Yaadein keeps search on Ollama", category="decision")
+    service.propose(content="Yaadein moves search to ONNX", category="decision", scope_type="user",
+                    scope_key="*", confidence=0.9, said_by="assistant")
+    gen = CannedGenerator("## Decisions\n- Search stays on Ollama [1]")
+    profile.build(service, gen)
+    assert "(decision; confirmed by the person;" in gen.prompts[0]
+    assert "(decision; suggested by the AI;" in gen.prompts[0]
+    assert "overrides any note that disagrees" in gen.prompts[0]

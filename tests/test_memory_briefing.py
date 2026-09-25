@@ -101,6 +101,19 @@ def test_briefing_lists_goals_first_including_unconfirmed(tmp_path):
         scope_key="*", confidence=0.9, evidence="applying to Acme",
     )
     result = service.briefing()
-    assert list(result)[0] == "goals"
+    assert list(result)[:2] == ["about_user", "goals"]
     assert [m["content"] for m in result["goals"]] == ["Land an Acme SWE III offer"]
     assert result["goals"][0]["unconfirmed"] is True
+
+
+def test_briefing_carries_the_latest_profile_page_without_citations(tmp_path):
+    service, _ = make_service(tmp_path)
+    assert service.briefing()["about_user"] is None
+    service.save_profile({
+        "id": "prof_1", "created_at": "2026-09-25T10:00:00+00:00",
+        "content": "## Goals\n- Land an Acme SWE III role [3, 7]\n- Buy example.md [12]",
+        "sources": {"3": "m3"}, "memory_count": 3, "audit_mark": 1,
+    })
+    about = service.briefing()["about_user"]
+    assert about == {"built_at": "2026-09-25T10:00:00+00:00",
+                     "text": "## Goals\n- Land an Acme SWE III role\n- Buy example.md"}

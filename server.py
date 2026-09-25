@@ -296,14 +296,38 @@ async def memory_tidy(background_tasks: BackgroundTasks, apply: bool = False, re
     return {"status": "queued", "apply": apply}
 
 
+_NOTE_FIELDS = ("id", "content", "evidence", "said_by", "category", "status", "created_at",
+                "source_harness", "source_session", "superseded_by")
+
+
 @app.get("/memory/profile")
 async def memory_profile():
-    """The latest profile page: Markdown content, and the memory id behind
-    each [n] citation."""
-    page = get_memory_service().latest_profile()
+    """The latest profile page: Markdown content, the memory id behind each
+    [n] citation, and each cited memory's details (what it says, the quote,
+    who said it, when, and whether it has since been retired)."""
+    service = get_memory_service()
+    page = service.latest_profile()
     if page is None:
         return JSONResponse(status_code=404, content={"error": "no profile page yet"})
-    return page
+    notes = {}
+    for number, memory_id in page["sources"].items():
+        memory = service.get(memory_id)
+        if memory is not None:
+            notes[number] = {field: getattr(memory, field) for field in _NOTE_FIELDS}
+    return {**page, "notes": notes}
+
+
+@app.post("/memory/{memory_id}/wrong")
+async def memory_wrong(memory_id: str):
+    """The user says this memory is not true: archive it (reversible,
+    audited), so recall and the next profile page leave it out."""
+    service = get_memory_service()
+    memory = service.get(memory_id)
+    if memory is None:
+        return JSONResponse(status_code=404, content={"error": f"no memory {memory_id}"})
+    if memory.status != "archived":
+        service.archive(memory_id, "marked not true by the user")
+    return {"id": memory_id, "status": "archived"}
 
 
 @app.post("/memory/profile/rebuild")

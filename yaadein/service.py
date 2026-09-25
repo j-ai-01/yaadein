@@ -17,6 +17,7 @@ from config import (
     MEMORY_DB_PATH, MEMORY_EPISODE_COLLECTION, MEMORY_EPISODE_RECENCY_HALFLIFE_DAYS,
     MEMORY_EPISODE_RECENCY_WEIGHT, MEMORY_KEYWORD_BONUS, MEMORY_TOP_K,
 )
+from yaadein.profile import plain as plain_profile
 from yaadein.scopes import USER_SCOPE_KEY
 from yaadein.store import MemoryStore
 from yaadein.types import Episode, Memory
@@ -52,6 +53,10 @@ class MemoryService:
     def audit(self, action: str, detail: dict) -> None:
         """Write one pass (a tidy batch, a profile build) to the audit log."""
         self._store.record(action, json.dumps(detail, ensure_ascii=False, sort_keys=True))
+
+    def get(self, memory_id: str) -> Optional[Memory]:
+        """One memory by id, or None."""
+        return self._store.get(memory_id)
 
     def save_profile(self, profile: dict) -> dict:
         """Store a new profile page version (see profile.py)."""
@@ -348,7 +353,10 @@ class MemoryService:
 
         returned = goals + facts + decisions + gotchas + conflicts
         self._store.record_retrieval(list(dict.fromkeys(m.id for m in returned)))
+        page = self._store.latest_profile()
+        about = {"built_at": page["created_at"], "text": plain_profile(page["content"])} if page else None
         return {
+            "about_user": about,
             "goals": [to_dict(m) for m in goals],
             "facts": [to_dict(m) for m in facts],
             "decisions": [to_dict(m) for m in decisions],

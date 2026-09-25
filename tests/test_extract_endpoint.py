@@ -83,3 +83,34 @@ def test_a_second_daemon_on_the_same_data_refuses_to_start(tmp_path):
         capture_output=True, text=True, timeout=60,
     )
     assert free.returncode == 0 and "ok" in free.stdout
+
+
+def test_profile_page_carries_its_notes_and_a_memory_can_be_marked_wrong(tmp_path, monkeypatch):
+    import math
+
+    from yaadein.service import MemoryService
+    from yaadein.store import MemoryStore
+    from yaadein.vector_index import MemoryVectorIndex
+
+    class Flat:
+        def embed(self, text):
+            return [1 / math.sqrt(2), 1 / math.sqrt(2)]
+
+    service = MemoryService(store=MemoryStore(tmp_path / "m.db"),
+                            vector_index=MemoryVectorIndex(tmp_path / "c", Flat(), "t_endpoint"))
+    monkeypatch.setattr(server, "get_memory_service", lambda: service)
+    client = TestClient(server.app)
+    assert client.get("/memory/profile").status_code == 404
+
+    onnx = service.propose(content="Yaadein moves search to ONNX", category="decision",
+                           scope_type="user", scope_key="*", confidence=0.9, evidence="move to ONNX",
+                           said_by="assistant")
+    service.save_profile({"id": "prof_1", "created_at": "2026-09-25T10:00:00+00:00",
+                          "content": "- Search moves to ONNX [1]", "sources": {"1": onnx.id},
+                          "memory_count": 1, "audit_mark": 1})
+    page = client.get("/memory/profile").json()
+    assert page["notes"]["1"]["evidence"] == "move to ONNX" and page["notes"]["1"]["said_by"] == "assistant"
+
+    assert client.post(f"/memory/{onnx.id}/wrong").json() == {"id": onnx.id, "status": "archived"}
+    assert service.get(onnx.id).status == "archived"
+    assert client.post("/memory/mem_nope/wrong").status_code == 404

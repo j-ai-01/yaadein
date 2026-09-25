@@ -31,7 +31,7 @@ _CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 _PROFILE_PROMPT = """You maintain a profile page about a person, built only from the \
 notes an AI assistant has collected from their conversations. The notes are \
 numbered and grouped: first notes about the person, then notes per project. Each \
-note shows its kind, who said it and its date.
+note shows its kind, who said it (or that the person confirmed it) and its date.
 
 Write the page in Markdown with exactly these sections:
 ## Who they are
@@ -50,7 +50,8 @@ Write the page in Markdown with exactly these sections:
 Rules:
 - Use only the notes. Never guess or add anything they don't say.
 - End every bullet with the numbers of the notes it rests on, like [12, 40].
-- When notes disagree, the newer note wins.
+- A note "confirmed by the person" is their own word or correction: it overrides \
+any note that disagrees with it. Otherwise, when notes disagree, the newer note wins.
 - A note "suggested by the AI" is not the person's own view: say "the AI \
 suggested" if you use it.
 - Call the person by their name if the notes give it, otherwise "they". Never \
@@ -75,14 +76,15 @@ def note_order(memories: List[Memory]) -> List[Memory]:
 
 
 def _notes_text(ordered: List[Memory]) -> str:
-    speaker = {"user": "said by the person", "assistant": "suggested by the AI"}
+    speaker = {"user": "said by the person", "assistant": "suggested by the AI", "confirmed": "confirmed by the person"}
     lines, scope = [], None
     for n, memory in enumerate(ordered, start=1):
         if (memory.scope_type, memory.scope_key) != scope:
             scope = (memory.scope_type, memory.scope_key)
             lines.append("\nAbout the person:" if scope[0] == "user" else f"\nProject {scope[1]}:")
         lines.append(
-            f"[{n}] ({memory.category}; {speaker.get(memory.said_by, 'source unknown')}; "
+            f"[{n}] ({memory.category}; "
+            f"{speaker['confirmed'] if memory.status == 'confirmed' else speaker.get(memory.said_by, 'source unknown')}; "
             f"{memory.created_at[:10]}) {memory.content}"
         )
     return "\n".join(lines).strip()
@@ -99,6 +101,11 @@ def citations(page: str, ordered: List[Memory]) -> tuple:
             else:
                 unknown += 1
     return sources, unknown
+
+
+def plain(page: str) -> str:
+    """The page without its [n] citations, for agents that read it as context."""
+    return re.sub(r"[ \t]+\n", "\n", _CITATION.sub("", page)).replace("  ", " ").strip()
 
 
 def is_due(latest: Optional[dict], last_change: int, now: datetime) -> bool:
