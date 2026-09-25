@@ -1,3 +1,4 @@
+from config import MEMORY_MAX_PER_SESSION
 from yaadein.gates import apply_gates
 from yaadein.types import Candidate
 
@@ -14,43 +15,88 @@ def cand(**overrides):
     return Candidate(**base)
 
 
+def kept(candidates, transcript=TRANSCRIPT):
+    return apply_gates(candidates, transcript)[0]
+
+
+def reasons(candidates, transcript=TRANSCRIPT):
+    return [reason for _, reason in apply_gates(candidates, transcript)[1]]
+
+
 def test_grounded_valid_candidate_survives():
-    assert len(apply_gates([cand()], TRANSCRIPT)) == 1
+    assert len(kept([cand()])) == 1
 
 
 def test_hallucinated_evidence_rejected():
     c = cand(evidence_quote="I love unittest dearly")
-    assert apply_gates([c], TRANSCRIPT) == []
+    assert kept([c]) == [] and reasons([c]) == ["grounding"]
 
 
 def test_grounding_is_whitespace_and_case_insensitive():
     c = cand(evidence_quote="i PREFER pytest   over unittest")
-    assert len(apply_gates([c], TRANSCRIPT)) == 1
+    assert len(kept([c])) == 1
 
 
 def test_invalid_category_rejected():
-    assert apply_gates([cand(category="opinion")], TRANSCRIPT) == []
+    assert reasons([cand(category="opinion")]) == ["category"]
 
 
 def test_low_confidence_rejected():
-    assert apply_gates([cand(confidence=0.3)], TRANSCRIPT) == []
+    assert reasons([cand(confidence=0.3)]) == ["confidence"]
 
 
 def test_too_short_content_rejected():
-    assert apply_gates([cand(content="pytest")], TRANSCRIPT) == []
+    assert reasons([cand(content="pytest")]) == ["length"]
 
 
 def test_batch_deduped_on_normalized_content():
     dupes = [cand(), cand(content="user prefers PYTEST over unittest")]
-    assert len(apply_gates(dupes, TRANSCRIPT)) == 1
+    assert len(kept(dupes)) == 1 and reasons(dupes) == ["duplicate"]
 
 
-def test_budget_keeps_highest_confidence():
+def test_budget_keeps_highest_confidence_and_records_the_rest():
     many = [
-        cand(content=f"Distinct durable fact number {i} about pytest", confidence=0.6 + i * 0.05,
+        cand(content=f"Distinct durable fact number {i} about pytest", confidence=0.6 + i * 0.01,
              evidence_quote="I prefer pytest over unittest")
-        for i in range(8)
+        for i in range(MEMORY_MAX_PER_SESSION + 3)
     ]
-    kept = apply_gates(many, TRANSCRIPT)
-    assert len(kept) == 5
-    assert kept[0].confidence >= kept[-1].confidence
+    survivors, rejected = apply_gates(many, TRANSCRIPT)
+    assert len(survivors) == MEMORY_MAX_PER_SESSION
+    assert survivors[0].confidence >= survivors[-1].confidence
+    assert [reason for _, reason in rejected] == ["cap"] * 3
+    assert max(c.confidence for c, _ in rejected) <= survivors[-1].confidence
+
+
+def test_goal_category_accepted():
+    assert len(kept([cand(category="goal", content="User is buying a lakeside apartment")])) == 1
+
+
+MARKDOWN = (
+    "ASSISTANT: **Subagent-Driven (recommended)** — fresh implementer per task. "
+    "Fixed by threading `runId` into both `dedupeKey` strings. "
+    "I\u2019d buy it directly from [NIC.md](https://www.nic.md/), the official .md registry."
+)
+
+
+def test_grounding_ignores_markdown_and_punctuation():
+    for quote in [
+        "Subagent-Driven (recommended) - fresh implementer per task",
+        "Fixed by threading runId into both dedupeKey strings.",
+        "I'd buy it directly from NIC.md, the official .md registry",
+    ]:
+        assert len(kept([cand(evidence_quote=quote)], MARKDOWN)) == 1, quote
+
+
+def test_quote_shortened_with_ellipsis_is_grounded_when_pieces_appear_in_order():
+    in_order = "fresh implementer per task... the official .md registry"
+    assert len(kept([cand(evidence_quote=in_order)], MARKDOWN)) == 1
+    assert len(kept([cand(evidence_quote="fresh implementer\u2026 dedupeKey strings")], MARKDOWN)) == 1
+    reversed_order = "the official .md registry... fresh implementer per task"
+    assert reasons([cand(evidence_quote=reversed_order)], MARKDOWN) == ["grounding"]
+    one_piece_invented = "fresh implementer per task... we always ship on Fridays"
+    assert reasons([cand(evidence_quote=one_piece_invented)], MARKDOWN) == ["grounding"]
+
+
+def test_grounding_matches_whole_words_only():
+    assert reasons([cand(evidence_quote="test over unit")]) == ["grounding"]
+    assert reasons([cand(evidence_quote="...")]) == ["grounding"]

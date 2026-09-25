@@ -4,7 +4,8 @@ quality gates -> write as `proposed` (or reinforce an existing near-duplicate).
 Idempotent per transcript content-hash, and incremental via a per-transcript
 turn "bookmark" so re-mining a growing transcript only distills turns added
 since the last successful pass — never re-reads or re-derives facts from
-turns already seen.
+turns already seen. New turns are read in full, one window at a time; the
+bookmark advances after each window, so a failure resumes where it stopped.
 """
 
 import json
@@ -23,7 +24,7 @@ from yaadein.llm import TextGenerator
 from yaadein.redact import redact
 from yaadein.scopes import USER_SCOPE_KEY, resolve_project_key
 from yaadein.service import MemoryService
-from yaadein.transcript import get_parser, transcript_text
+from yaadein.transcript import get_parser, transcript_windows
 from yaadein.types import Candidate
 from utils.file_hash import file_hash
 from utils.ingest_tracker import load_ingested, save_ingested
@@ -35,6 +36,9 @@ below and extract durable facts worth remembering in future sessions.
 
 Extract ONLY:
 - preferences the user stated (tools, style, workflow)
+- goals: outcomes the user personally wants to reach (a role to land, something \
+to buy, a project to launch), with any deadline, budget or constraint. A \
+requirement, spec or task inside a project is not a goal
 - decisions made, with their reasons
 - environment facts or project conventions not obvious from the code
 - gotchas: surprising problems and their causes
@@ -50,7 +54,7 @@ must include that name — a fact that loses its name becomes unfindable.
 
 Return a JSON array and nothing else. Each item:
 {{"content": "<one distilled fact, a single sentence>", \
-"category": "preference|decision|fact|gotcha", \
+"category": "preference|goal|decision|fact|gotcha", \
 "scope": "user|project", \
 "confidence": 0.0-1.0, \
 "evidence_quote": "<short verbatim quote from the transcript proving this>"}}
@@ -111,7 +115,9 @@ def _parse_candidates(raw: str) -> Optional[List[Candidate]]:
 class ExtractionResult:
     """Outcome of one `Extractor.extract()` call: ids written as new proposed
     memories, ids reinforced instead, how many candidates were gated out,
-    whether the transcript was already fully processed, and any pipeline error."""
+    whether the transcript was already fully processed, and any pipeline error.
+    A transcript read in several windows adds up across them; episode_id is
+    the last window's episode."""
 
     written: List[str] = field(default_factory=list)
     reinforced: List[str] = field(default_factory=list)
@@ -171,19 +177,39 @@ class Extractor:
         bookmark = record.get("turns", 0) if record else 0
         if bookmark > len(turns):  # transcript rewritten/truncated
             bookmark = 0
-        new_turns = turns[bookmark:]
-        text = transcript_text(new_turns, MEMORY_TRANSCRIPT_MAX_CHARS)
-        if not text.strip():
-            self._mark_processed(processed, transcript_path, transcript_hash, len(turns))
-            return ExtractionResult()
+        result = ExtractionResult()
+        for turn_count, text in transcript_windows(turns[bookmark:], MEMORY_TRANSCRIPT_MAX_CHARS):
+            window_end = bookmark + turn_count
+            self._extract_window(
+                text, result, transcript_path, source_harness, project_path,
+                session_id, transcript_format, bookmark, window_end,
+            )
+            if result.error:
+                return result  # bookmark stays at the last finished window: retryable
+            bookmark = window_end
+            if bookmark < len(turns):
+                # Partial progress has no hash, so the next run resumes here.
+                self._mark_processed(processed, transcript_path, "", bookmark)
+        self._mark_processed(processed, transcript_path, transcript_hash, len(turns))
+        return result
 
+    def _extract_window(
+        self, text, result, transcript_path, source_harness, project_path,
+        session_id, transcript_format, turn_start, turn_end,
+    ) -> None:
+        """Distill one window of turns [turn_start, turn_end) into memories and
+        an episode, adding to `result`. When a step fails it sets result.error
+        and stops, and the caller keeps the bookmark before this window."""
+        if not text:
+            return  # only injected turns: nothing the user said to read
         clean = redact(text)
         self._take_calls()  # start this pass's model log clean
         try:
             raw = self._generator.generate(_DISTILL_PROMPT.format(transcript=clean))
         except Exception as e:
             logger.exception("distillation failed for %s", transcript_path)
-            return ExtractionResult(error=str(e))
+            result.error = str(e)
+            return
 
         candidates = _parse_candidates(raw)
         if candidates is None:
@@ -191,9 +217,9 @@ class Extractor:
                 "unparseable LLM output for %s (first 200 chars): %r",
                 transcript_path, raw[:200],
             )
-            result = ExtractionResult(error="unparseable LLM output")
-            self._audit_pass(transcript_path, source_harness, session_id, bookmark, len(turns), result)
-            return result
+            result.error = "unparseable LLM output"
+            self._audit_pass(transcript_path, source_harness, session_id, turn_start, turn_end, ExtractionResult(error=result.error), [])
+            return
 
         summary = None
         if self._service.has_episode_index:
@@ -203,16 +229,18 @@ class Extractor:
                 ).strip()
             except Exception as e:
                 logger.exception("episode summary failed for %s", transcript_path)
-                return ExtractionResult(error=f"episode summary failed: {e}")
+                result.error = f"episode summary failed: {e}"
+                return
             if not summary:
-                return ExtractionResult(error="empty episode summary")
+                result.error = "empty episode summary"
+                return
 
-        survivors = apply_gates(candidates, clean)
+        survivors, rejected = apply_gates(candidates, clean)
         project_key = resolve_project_key(project_path) if project_path else None
 
         episode_id = f"ep_{uuid.uuid4().hex[:12]}" if summary else None
 
-        result = ExtractionResult(skipped=len(candidates) - len(survivors))
+        window = ExtractionResult(skipped=len(rejected))
         try:
             for candidate in survivors:
                 if candidate.scope == "project" and project_key:
@@ -224,7 +252,7 @@ class Extractor:
                     # Similarity-only dedup: this can reinforce a memory that the
                     # transcript actually contradicts. Contradiction handling is Plan 3.
                     self._service.reinforce(similar[0].id, session_id)
-                    result.reinforced.append(similar[0].id)
+                    window.reinforced.append(similar[0].id)
                 else:
                     saved = self._service.propose(
                         content=candidate.content, category=candidate.category,
@@ -233,11 +261,13 @@ class Extractor:
                         source_harness=source_harness, source_session=session_id,
                         episode_id=episode_id,
                     )
-                    result.written.append(saved.id)
+                    window.written.append(saved.id)
         except Exception as e:
             logger.exception("candidate write failed for %s", transcript_path)
+            result.written += window.written
+            result.reinforced += window.reinforced
             result.error = str(e)
-            return result
+            return
 
         if summary:
             try:
@@ -249,17 +279,21 @@ class Extractor:
                     session_id=session_id, source_harness=source_harness,
                     transcript_path=str(transcript_path),
                     transcript_format=transcript_format,
-                    turn_start=bookmark, turn_end=len(turns),
+                    turn_start=turn_start, turn_end=turn_end,
                 )
-                result.episode_id = saved_episode.id
+                window.episode_id = saved_episode.id
             except Exception as e:
                 logger.exception("episode write failed for %s", transcript_path)
+                result.written += window.written
+                result.reinforced += window.reinforced
                 result.error = f"episode write failed: {e}"
-                return result   # not marked processed — retryable (R9.2, D5 corner)
+                return   # not marked processed — retryable (R9.2, D5 corner)
 
-        self._audit_pass(transcript_path, source_harness, session_id, bookmark, len(turns), result)
-        self._mark_processed(processed, transcript_path, transcript_hash, len(turns))
-        return result
+        self._audit_pass(transcript_path, source_harness, session_id, turn_start, turn_end, window, rejected)
+        result.written += window.written
+        result.reinforced += window.reinforced
+        result.skipped += window.skipped
+        result.episode_id = window.episode_id or result.episode_id
 
     def _take_calls(self) -> list:
         """The generator's model calls since the last take (empty for generators
@@ -267,10 +301,11 @@ class Extractor:
         calls = getattr(self._generator, "calls", None)
         return calls.take() if calls is not None else []
 
-    def _audit_pass(self, transcript_path, source_harness, session_id, turn_start, turn_end, result) -> None:
+    def _audit_pass(self, transcript_path, source_harness, session_id, turn_start, turn_end, result, rejected) -> None:
         """Record which transcript turns were read, which model(s) answered, the
-        cost, and which memories came out, so any memory can be traced back to
-        the exact pass, model and source that produced it."""
+        cost, which memories came out and which candidates the gates dropped
+        (and why), so any memory can be traced back to the exact pass, model
+        and source that produced it, and every drop can be reviewed."""
         calls = self._take_calls()
         try:
             self._service.record_extraction({
@@ -283,6 +318,10 @@ class Extractor:
                 "written": result.written,
                 "reinforced": result.reinforced,
                 "gated_out": result.skipped,
+                "rejected": [
+                    {"content": c.content[:300], "category": c.category, "reason": reason}
+                    for c, reason in rejected
+                ],
                 "episode": result.episode_id,
                 "error": result.error,
             })

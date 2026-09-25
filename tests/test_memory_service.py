@@ -215,7 +215,7 @@ def test_get_memory_service_builds_singleton_without_network(monkeypatch):
     fake_module.MemoryVectorIndex = MagicMock()
 
     with patch.dict(sys.modules, {"yaadein.vector_index": fake_module}):
-        with patch("yaadein.store.MemoryStore"):
+        with patch("yaadein.service.MemoryStore"), patch("yaadein.service.MemoryVectorIndex"):
             result = service_module.get_memory_service()
             again = service_module.get_memory_service()
 

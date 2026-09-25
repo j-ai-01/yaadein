@@ -3,7 +3,7 @@ from yaadein.transcript import (
     Turn,
     parse_codex_transcript,
     parse_transcript,
-    transcript_text,
+    transcript_windows,
 )
 
 
@@ -61,16 +61,54 @@ def test_skips_malformed_lines_and_harness_injected_user_text(tmp_path):
     assert parse_transcript(p) == [Turn("user", "real question")]
 
 
-def test_transcript_text_formats_roles():
+def test_windows_format_roles():
     turns = [Turn("user", "hi"), Turn("assistant", "hello")]
-    assert transcript_text(turns, max_chars=1000) == "USER: hi\nASSISTANT: hello"
+    assert transcript_windows(turns, max_chars=1000) == [(2, "USER: hi\nASSISTANT: hello")]
 
 
-def test_transcript_text_keeps_tail_when_over_budget():
-    turns = [Turn("user", "old " * 50), Turn("assistant", "recent answer")]
-    out = transcript_text(turns, max_chars=40)
-    assert "recent answer" in out
-    assert "old" not in out
+def test_windows_read_every_turn_within_the_budget():
+    turns = [Turn("user", f"message number {i} " + "x" * 30) for i in range(20)]
+    windows = transcript_windows(turns, max_chars=200)
+    assert len(windows) > 1
+    assert sum(count for count, _ in windows) == len(turns)
+    assert all(len(text) <= 200 for _, text in windows)
+    text = "\n".join(text for _, text in windows)
+    assert all(f"message number {i} " in text for i in range(20))
+
+
+def test_window_keeps_the_start_of_a_turn_longer_than_the_budget():
+    windows = transcript_windows([Turn("user", "start " + "x" * 500), Turn("user", "next")], max_chars=40)
+    assert windows[0] == (1, ("USER: start " + "x" * 500)[:40])
+    assert windows[1] == (1, "USER: next")
+
+
+def test_injected_turns_are_counted_but_never_read():
+    turns = [
+        Turn("user", "I prefer pytest"),
+        Turn("user", "Base directory for this skill: ...", injected=True),
+        Turn("assistant", "Noted."),
+        Turn("user", "Continue from where you left off.", injected=True),
+    ]
+    assert transcript_windows(turns, max_chars=1000) == [(4, "USER: I prefer pytest\nASSISTANT: Noted.")]
+    assert transcript_windows(turns[3:], max_chars=1000) == [(1, "")]
+
+
+def test_claude_injected_entries_are_marked_not_dropped(tmp_path):
+    p = tmp_path / "s.jsonl"
+    skill = {"type": "text", "text": "Base directory for this skill: /x\n# Brainstorming"}
+    write_jsonl(p, [
+        user_str("I prefer pytest"),
+        {"type": "user", "isMeta": True, "message": {"role": "user", "content": [skill]}},
+        {**user_str("This session is being continued from a previous conversation..."),
+         "isCompactSummary": True},
+        {**assistant_blocks([{"type": "text", "text": "subagent reply"}]), "isSidechain": True},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": "[Request interrupted by user for tool use]"}]}},
+        assistant_blocks([{"type": "text", "text": "Noted."}]),
+    ])
+    turns = parse_transcript(p)
+    assert [t.injected for t in turns] == [False, True, True, True, True, False]
+    assert transcript_windows(turns, 1000) == [(6, "USER: I prefer pytest\nASSISTANT: Noted.")]
 
 
 def test_skips_entry_with_non_dict_message(tmp_path):
@@ -129,6 +167,37 @@ def test_parses_codex_response_items_once(tmp_path):
     assert parse_codex_transcript(p) == [
         Turn("user", "Can Yaadein read Codex sessions?"),
         Turn("assistant", "Yes, with a Codex parser."),
+    ]
+
+
+def codex_user(text):
+    return {"type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}],
+    }}
+
+
+def test_codex_subagent_sessions_are_all_injected(tmp_path):
+    p = tmp_path / "guardian.jsonl"
+    write_jsonl(p, [
+        {"type": "session_meta", "payload": {"source": {"subagent": {"other": "guardian"}}}},
+        codex_user("The following is the Codex agent history whose request action you are assessing."),
+    ])
+    turns = parse_codex_transcript(p)
+    assert len(turns) == 1 and turns[0].injected
+    assert transcript_windows(turns, 1000) == [(1, "")]
+
+
+def test_codex_attached_files_header_keeps_only_the_request(tmp_path):
+    p = tmp_path / "codex.jsonl"
+    write_jsonl(p, [
+        {"type": "session_meta", "payload": {"source": "vscode"}},
+        codex_user("# Files mentioned by the user:\n\n## shot.png: /var/folders/x/shot.png\n\n"
+                   "## My request for Codex:\nSee the symbol"),
+        codex_user("# Files mentioned by the user: but no request header"),
+    ])
+    assert parse_codex_transcript(p) == [
+        Turn("user", "See the symbol"),
+        Turn("user", "# Files mentioned by the user: but no request header"),
     ]
 
 

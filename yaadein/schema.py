@@ -68,6 +68,49 @@ MIGRATIONS = [
     ALTER TABLE memories ADD COLUMN episode_id TEXT;
     CREATE INDEX idx_memories_episode ON memories (episode_id);
     """,
+    # v3: a 'goal' category (what the user is working toward). SQLite can't
+    # change a CHECK in place, so the table is rebuilt, in one transaction.
+    """
+    BEGIN;
+    CREATE TABLE memories_v3 (
+        id TEXT PRIMARY KEY,
+        content TEXT NOT NULL,
+        category TEXT NOT NULL
+            CHECK (category IN ('preference', 'goal', 'decision', 'fact', 'gotcha')),
+        scope_type TEXT NOT NULL
+            CHECK (scope_type IN ('user', 'project', 'shared')),
+        scope_key TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'proposed'
+            CHECK (status IN ('proposed', 'confirmed', 'archived')),
+        confidence REAL NOT NULL DEFAULT 1.0,
+        source_harness TEXT,
+        source_session TEXT,
+        evidence TEXT,
+        created_at TEXT NOT NULL,
+        last_retrieved TEXT,
+        times_retrieved INTEGER NOT NULL DEFAULT 0,
+        times_used INTEGER NOT NULL DEFAULT 0,
+        superseded_by TEXT,
+        conflict_with TEXT,
+        episode_id TEXT
+    );
+    INSERT INTO memories_v3 (
+        id, content, category, scope_type, scope_key, status, confidence,
+        source_harness, source_session, evidence, created_at, last_retrieved,
+        times_retrieved, times_used, superseded_by, conflict_with, episode_id
+    )
+    SELECT
+        id, content, category, scope_type, scope_key, status, confidence,
+        source_harness, source_session, evidence, created_at, last_retrieved,
+        times_retrieved, times_used, superseded_by, conflict_with, episode_id
+    FROM memories;
+    DROP TABLE memories;
+    ALTER TABLE memories_v3 RENAME TO memories;
+    CREATE INDEX idx_memories_scope ON memories (scope_type, scope_key);
+    CREATE INDEX idx_memories_status ON memories (status);
+    CREATE INDEX idx_memories_episode ON memories (episode_id);
+    COMMIT;
+    """,
 ]
 
 

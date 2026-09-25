@@ -257,9 +257,10 @@ class MemoryService:
         return removed
 
     def briefing(self, project_key: Optional[str] = None) -> dict:
-        """Build the session-start digest for the `memory_briefing` tool: top
-        confirmed facts/preferences by retrieval count, recent decisions,
-        active gotchas (confirmed or proposed), and any unresolved conflicts —
+        """Build the session-start digest for the `memory_briefing` tool: current
+        goals (confirmed or proposed), top confirmed facts/preferences by
+        retrieval count, recent decisions, active gotchas (confirmed or
+        proposed), and any unresolved conflicts —
         each capped per config.MEMORY_BRIEFING_LIMITS and scoped to `project_key`."""
         candidates = [
             m for m in self._store.list()
@@ -275,6 +276,10 @@ class MemoryService:
             return d
 
         confirmed = [m for m in candidates if m.status == "confirmed"]
+        goals = sorted(
+            (m for m in candidates if m.category == "goal"),
+            key=lambda m: m.created_at, reverse=True,
+        )[: MEMORY_BRIEFING_LIMITS["goals"]]
         facts = sorted(
             (m for m in confirmed if m.category in ("preference", "fact")),
             key=lambda m: m.times_retrieved, reverse=True,
@@ -302,9 +307,10 @@ class MemoryService:
                 if len(recent) >= MEMORY_BRIEFING_LIMITS["conversations"]:
                     break
 
-        returned = facts + decisions + gotchas + conflicts
+        returned = goals + facts + decisions + gotchas + conflicts
         self._store.record_retrieval(list(dict.fromkeys(m.id for m in returned)))
         return {
+            "goals": [to_dict(m) for m in goals],
             "facts": [to_dict(m) for m in facts],
             "decisions": [to_dict(m) for m in decisions],
             "gotchas": [to_dict(m) for m in gotchas],

@@ -13,7 +13,7 @@ def _memory_columns(conn):
 def test_fresh_db_migrates_to_v2_with_episodes(tmp_path):
     conn = connect(tmp_path / "m.db")
     migrate(conn)
-    assert schema_version(conn) == 2
+    assert schema_version(conn) == len(MIGRATIONS)
     assert "episodes" in _tables(conn)
     assert "episode_id" in _memory_columns(conn)
     conn.close()
@@ -36,7 +36,7 @@ def test_v1_db_migrates_losslessly(tmp_path):
     conn.commit()
 
     migrate(conn)
-    assert schema_version(conn) == 2
+    assert schema_version(conn) == len(MIGRATIONS)
     row = conn.execute("SELECT * FROM memories WHERE id='mem_v1row'").fetchone()
     assert row["content"] == "old fact"
     assert row["episode_id"] is None

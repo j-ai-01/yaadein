@@ -68,7 +68,7 @@ MEMORY_CHROMA_DIR = MEMORY_DIR / "chroma_db"
 MEMORY_COLLECTION = "yaadein_memories"
 MEMORY_TOP_K = _env_int("TOP_K", 5)
 MEMORY_KEYWORD_BONUS = 0.1
-MEMORY_BRIEFING_LIMITS = {"facts": 10, "decisions": 5, "gotchas": 5, "conversations": 3}
+MEMORY_BRIEFING_LIMITS = {"goals": 5, "facts": 10, "decisions": 5, "gotchas": 5, "conversations": 3}
 
 # ── Episodic memory (v2) ──────────────────────────────────
 MEMORY_EPISODE_COLLECTION = "yaadein_episodes"
@@ -77,12 +77,16 @@ MEMORY_EPISODE_RECENCY_WEIGHT = _env_float("EPISODE_RECENCY_WEIGHT", 0.15)
 MEMORY_EPISODE_RECENCY_HALFLIFE_DAYS = _env_float("EPISODE_RECENCY_HALFLIFE_DAYS", 7.0)
 
 # ── Extraction pipeline ───────────────────────────────────
-MEMORY_MAX_PER_SESSION = _env_int("MAX_PER_SESSION", 5)
+# Most memories kept from one window of transcript (see TRANSCRIPT_MAX_CHARS);
+# a guard against a runaway model, not a quality filter: real 16k-character
+# windows yield up to ~10 grounded facts.
+MEMORY_MAX_PER_SESSION = _env_int("MAX_PER_SESSION", 12)
 MEMORY_CONFIDENCE_FLOOR = _env_float("CONFIDENCE_FLOOR", 0.6)
 MEMORY_REINFORCE_THRESHOLD = _env_float("REINFORCE_THRESHOLD", 0.85)
-# Sized for the local gemma4's 8192-token window with room for the prompt
-# (code-heavy text runs ~3 chars/token). Hosted models can read far more; raising
-# this is paired with per-pass fact limits, so it stays until reading is reworked.
+# New transcript text is read in full, in windows of at most this many
+# characters: one model call (plus one summary) and one episode per window.
+# 16k fits a local 8192-token model with room for the prompt (code-heavy text
+# runs ~3 chars/token), and keeps each hosted call small enough to read closely.
 MEMORY_TRANSCRIPT_MAX_CHARS = _env_int("TRANSCRIPT_MAX_CHARS", 16000)
 MEMORY_EXTRACT_LOG = MEMORY_DIR / ".extracted.json"
 MEMORY_LLM_SPEND_LOG = MEMORY_DIR / ".llm_spend.json"

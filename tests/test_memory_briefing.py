@@ -91,3 +91,16 @@ def test_briefing_dedupes_retrieval_for_overlapping_sections(tmp_path):
     saved = store.add(confirmed_with_conflict)
     service.briefing()
     assert store.get(saved.id).times_retrieved == 1
+
+
+def test_briefing_lists_goals_first_including_unconfirmed(tmp_path):
+    service, _ = make_service(tmp_path)
+    service.remember("User prefers pytest", category="preference")
+    service.propose(
+        content="Land an Acme SWE III offer", category="goal", scope_type="user",
+        scope_key="*", confidence=0.9, evidence="applying to Acme",
+    )
+    result = service.briefing()
+    assert list(result)[0] == "goals"
+    assert [m["content"] for m in result["goals"]] == ["Land an Acme SWE III offer"]
+    assert result["goals"][0]["unconfirmed"] is True

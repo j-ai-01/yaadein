@@ -57,8 +57,8 @@ def memory_tool_definitions() -> list:
             name="remember",
             description=(
                 "Save a durable fact to the user's persistent memory, shared across "
-                "all AI agents. Use for preferences, decisions with reasons, and "
-                "project gotchas the user states or confirms."
+                "all AI agents. Use for preferences, goals the user is working toward, "
+                "decisions with reasons, and project gotchas the user states or confirms."
             ),
             inputSchema={
                 "type": "object",
@@ -66,7 +66,7 @@ def memory_tool_definitions() -> list:
                     "content": {"type": "string", "description": "One distilled fact."},
                     "category": {
                         "type": "string",
-                        "enum": ["preference", "decision", "fact", "gotcha"],
+                        "enum": ["preference", "goal", "decision", "fact", "gotcha"],
                         "description": "Kind of fact (default: fact).",
                     },
                     "project_path": {
@@ -94,9 +94,9 @@ def memory_tool_definitions() -> list:
         types.Tool(
             name="memory_briefing",
             description=(
-                "Get a session-start digest of what is known: top user preferences "
-                "and facts, recent decisions, active gotchas, and unresolved "
-                "conflicts. Call once at the start of a session."
+                "Get a session-start digest of what is known: the user's current "
+                "goals, top preferences and facts, recent decisions, active gotchas, "
+                "and unresolved conflicts. Call once at the start of a session."
             ),
             inputSchema={
                 "type": "object",

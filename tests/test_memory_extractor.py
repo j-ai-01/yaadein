@@ -593,3 +593,88 @@ def test_call_logs_do_not_mix_across_threads():
     for thread in threads: thread.start()
     for thread in threads: thread.join()
     assert all(seen[name] == [{"model": name, "cost_usd": 0.0}] for name in seen)
+
+
+def write_turns(tmp_path, texts):
+    p = tmp_path / "long.jsonl"
+    p.write_text("\n".join(
+        json.dumps({"type": "user", "message": {"role": "user", "content": t}}) for t in texts
+    ))
+    return p
+
+
+def test_long_transcript_is_read_in_full_one_window_at_a_time(tmp_path, monkeypatch):
+    monkeypatch.setattr("yaadein.extractor.MEMORY_TRANSCRIPT_MAX_CHARS", 120)
+    texts = [f"Turn {i}: we deploy through the blue pipeline, step {i}." for i in range(8)]
+    transcript = write_turns(tmp_path, texts)
+    gen = LoggingGenerator("[]")
+    extractor, store, _ = make_extractor(tmp_path, gen)
+
+    result = extractor.extract(transcript, session_id="long")
+    assert result.error is None
+    assert len(gen.prompts) > 1
+    read = "".join(gen.prompts)
+    assert all(f"Turn {i}:" in read for i in range(8)), "no turn may be skipped"
+    passes = audit_rows(store, "extract")
+    assert [p["turns"] for p in passes] == sorted(p["turns"] for p in passes)
+    assert passes[0]["turns"][0] == 0 and passes[-1]["turns"][1] == 8
+    assert all(a["turns"][1] == b["turns"][0] for a, b in zip(passes, passes[1:]))
+    assert extractor.extract(transcript).already_processed is True
+
+
+def test_failure_mid_transcript_resumes_at_the_failed_window(tmp_path, monkeypatch):
+    monkeypatch.setattr("yaadein.extractor.MEMORY_TRANSCRIPT_MAX_CHARS", 120)
+    texts = [f"Turn {i}: we deploy through the blue pipeline, step {i}." for i in range(8)]
+    transcript = write_turns(tmp_path, texts)
+    gen = SequencedGenerator(["[]"])  # first window succeeds, second raises
+    extractor, _, _ = make_extractor(tmp_path, gen)
+    result = extractor.extract(transcript)
+    assert result.error is not None
+    first_window = gen.prompts[0]
+
+    retry = CannedGenerator("[]")
+    extractor._generator = retry
+    assert extractor.extract(transcript).error is None
+    assert retry.prompts[0] == gen.prompts[1], "resumes with the window that failed"
+    assert all(prompt != first_window for prompt in retry.prompts), "finished window not re-read"
+
+
+def test_rejected_candidates_are_audited_with_their_reason(tmp_path):
+    transcript = write_transcript(tmp_path, "I prefer pytest over unittest, always.")
+    response = json.dumps([
+        {"content": "User prefers pytest over unittest", "category": "preference",
+         "scope": "user", "confidence": 0.9, "evidence_quote": "I prefer pytest over unittest"},
+        {"content": "User loves tabs over spaces", "category": "preference",
+         "scope": "user", "confidence": 0.9, "evidence_quote": "tabs forever"},
+    ])
+    extractor, store, _ = make_extractor(tmp_path, LoggingGenerator(response))
+    extractor.extract(transcript)
+    [entry] = audit_rows(store, "extract")
+    assert entry["gated_out"] == 1
+    assert entry["rejected"] == [
+        {"content": "User loves tabs over spaces", "category": "preference", "reason": "grounding"}
+    ]
+
+
+def test_transcript_of_only_injected_text_costs_no_model_call(tmp_path):
+    transcript = tmp_path / "skill.jsonl"
+    transcript.write_text(json.dumps({"type": "user", "isMeta": True, "message": {
+        "role": "user", "content": [{"type": "text", "text": "Base directory for this skill: /x"}]}}))
+    gen = CannedGenerator("[]")
+    extractor, store, _ = make_extractor(tmp_path, gen)
+    result = extractor.extract(transcript)
+    assert result.error is None and gen.prompts == []
+    assert audit_rows(store, "extract") == []
+    assert extractor.extract(transcript).already_processed is True
+
+
+def test_goals_are_extracted_as_their_own_category(tmp_path):
+    transcript = write_transcript(tmp_path, "I want to buy a flat in Example Towers by June.")
+    response = json.dumps([{
+        "content": "User is buying a lakeside apartment in Example Towers, targeting June",
+        "category": "goal", "scope": "user", "confidence": 0.9,
+        "evidence_quote": "I want to buy a flat in Example Towers by June",
+    }])
+    extractor, store, _ = make_extractor(tmp_path, CannedGenerator(response))
+    [memory_id] = extractor.extract(transcript).written
+    assert store.get(memory_id).category == "goal"

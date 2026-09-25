@@ -32,7 +32,7 @@ Two doors into the memory:
 
 1. **Agents read & write directly** via six MCP tools (see [Tools](#the-six-tools)).
 2. **Auto-extraction:** when a session ends, its transcript runs through a
-   five-stage pipeline — parse → **redact secrets** → distill with a local
+   five-stage pipeline — parse → **redact secrets** → distill with an
    LLM → quality-gate → write as `proposed` with full provenance.
 
 Since v2, every extraction pass also records an **episode** — a write-once
@@ -200,7 +200,7 @@ closes instantly and nothing breaks — that transcript is simply skipped
 |---|---|---|
 | `remember` | you ("remember this") or the agent when you state a clear preference/decision | Save a durable fact — lands `confirmed` |
 | `recall_memory` | the agent, whenever your question touches preferences or project knowledge | Semantic search, ranked; `project_path` adds project scope |
-| `memory_briefing` | agent at session start | Digest: top facts, recent decisions, gotchas, conflicts, recently discussed |
+| `memory_briefing` | agent at session start | Digest: goals, top facts, recent decisions, gotchas, conflicts, recently discussed |
 | `forget_memory` | you, essentially always | Permanent delete (audit-logged) |
 | `recall_conversations` | the agent, when you refer to a past discussion | Search episode summaries by meaning, recency-weighted |
 | `read_conversation` | the agent, after recall_conversations | One episode's summary + verbatim (redacted) excerpt + linked facts |
@@ -212,12 +212,25 @@ current project's; other projects' memories stay invisible.
 
 ### What auto-extraction keeps (and rejects)
 
-Kept: preferences, decisions **with reasons**, environment facts, gotchas.
+Kept: preferences, **goals** (what you're working toward, with deadlines or
+budgets), decisions **with reasons**, environment facts, gotchas.
 Rejected: session-local trivia, anything derivable from the code, vague
-observations, anything whose evidence quote isn't literally in the
-transcript (hallucination guard), anything past the 5-per-session budget.
-Everything extracted lands as **`proposed`** (labeled unconfirmed) with the
-verbatim evidence quote and source session id attached.
+observations, anything whose evidence quote isn't in the transcript word for
+word (hallucination guard; case, punctuation and Markdown are ignored, and a
+quote shortened with "..." counts when every piece appears in order), and
+anything past the budget of 12 per window. Every rejection is logged with its
+reason (see [Inspecting the brain](#inspecting-the-brain)). Everything extracted lands as
+**`proposed`** (labeled unconfirmed) with the evidence quote and source
+session id attached.
+
+**Only your words count as yours.** Text a harness puts into the conversation
+(skill documents Claude Code loads, image notes, "continue" nudges, compaction
+summaries, Codex's attached-file headers) and agent-to-agent sessions (Codex's
+safety reviewer and spawned subagents) are never read.
+
+**Whole conversations:** new turns are read in full, in windows of up to 16,000
+characters (one model call plus one summary each). The bookmark advances after
+every window, so a failure resumes at the window that failed.
 
 **Secrets:** transcripts are scrubbed (AWS keys, GitHub/OpenAI-style tokens,
 bearer tokens, private-key blocks, `password=`/`api_key=`-style assignments,
@@ -272,6 +285,9 @@ sqlite3 memory_store/memories.db "SELECT source_harness, source_session, evidenc
 
 # ...and the extraction pass behind it: transcript, turns read, model that answered, cost
 sqlite3 memory_store/memories.db "SELECT ts, detail FROM audit_log WHERE action='extract' AND detail LIKE '%<memory-id>%';"
+
+# what the gates threw away in recent passes, and why
+sqlite3 memory_store/memories.db "SELECT ts, json_extract(detail,'$.rejected') FROM audit_log WHERE action='extract' ORDER BY id DESC LIMIT 5;"
 
 # what hosted extraction has cost, month by month
 cat memory_store/.llm_spend.json
@@ -378,7 +394,7 @@ Every module now carries purpose docstrings — this table is the index:
 | `yaadein/scopes.py` | Project identity: git remote → repo root → path | — |
 | `yaadein/service.py` | The brain's API: remember/propose/recall/briefing/forget/find_similar/reinforce | store, vector_index, scopes |
 | `yaadein/mcp_tools.py` | The six MCP tool definitions + dispatch (descriptions steer agent behavior) | service, scopes |
-| `yaadein/transcript.py` | Claude Code JSONL parser + `PARSERS` registry + tail truncation | — |
+| `yaadein/transcript.py` | Claude Code + Codex parsers, `PARSERS` registry, reading windows | — |
 | `yaadein/redact.py` | Secret scrubbing (secret env values + patterns + long hex + entropy) — runs before any LLM sees text | — |
 | `yaadein/gates.py` | Hallucination defense: grounding, budget, confidence floor, batch dedupe | types, config |
 | `yaadein/llm.py` | `TextGenerator` protocol, `OpenRouterGenerator` (fallback models, retries, spend cap), `OllamaGenerator`, `build_generator()` | config |
@@ -412,19 +428,21 @@ service.recall(query, project_key)
 ```
 POST /memory/extract ──background──► extractor.extract(path)
   0. hash check: unchanged file? → skip.  bookmark: slice turns[seen:]
-  1. transcript.parse_transcript    jsonl → clean Turns (new ones only)
+  1. transcript parser              jsonl → Turns; harness text marked injected
+     transcript_windows             new turns → ≤16k-char windows; steps 2-8 per window
   2. redact.redact                  secrets never reach the LLM
   3. llm.generate(distill prompt)   the extraction LLM proposes candidate facts
   4. llm.generate(summary prompt)   summary (LLM call #2), skipped if no episode index
-  5. gates.apply_gates              no verbatim evidence → rejected; max 5
+  5. gates.apply_gates              evidence not in the window → rejected; max 12;
+                                    every rejection + reason goes to the audit
   6. per survivor: service.find_similar ≥ 0.85?
        yes → service.reinforce      (same fact re-learned = confidence +0.1)
        no  → service.propose        status=proposed, stamped with episode_id
   7. service.record_episode         redacted excerpt + transcript pointer,
                                     preset episode id, using the step-4 summary
-  8. mark processed (hash + bookmark advanced)
+  8. bookmark advanced past the window (hash saved after the last one)
      ordering is atomic-retryable (R9.1): any failure before step 8 leaves
-     the transcript unprocessed — a retry re-runs the window; dedup bounds it
+     the window unprocessed — a retry re-runs that window; dedup bounds it
 ```
 
 **Flow 4 — the watcher loop** (`server.start_transcript_watcher`):
