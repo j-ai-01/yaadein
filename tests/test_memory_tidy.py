@@ -5,9 +5,12 @@ import numpy as np
 
 from yaadein.service import MemoryService
 from yaadein.store import MemoryStore
-from yaadein.tidy import BATCH_SIZE, _chain, batches, tidy, verdict
+from yaadein.tidy import BATCH_SIZE, _chain, _loses_detail, batches, tidy, verdict
 from yaadein.types import Memory
 from yaadein.vector_index import MemoryVectorIndex
+
+
+SAME = {f"m{i}": [1.0, 0.0] for i in range(10)}
 
 
 class FakeEmbedder:
@@ -35,8 +38,8 @@ def make_service(tmp_path):
     return MemoryService(store=store, vector_index=index), store
 
 
-def memory(i, category="fact", status="proposed", scope=("user", "*")):
-    return Memory(id=f"m{i}", content=f"note {i}", category=category,
+def memory(i, category="fact", status="proposed", scope=("user", "*"), content=None):
+    return Memory(id=f"m{i}", content=content or f"note {i}", category=category,
                   scope_type=scope[0], scope_key=scope[1], status=status)
 
 
@@ -55,8 +58,35 @@ def test_batches_stay_within_one_scope_and_the_batch_size():
     assert all(len({(m.scope_type, m.scope_key) for m in b}) == 1 for b in result)
 
 
+def test_goals_are_reviewed_together_first_across_scopes():
+    mems = [memory(1), memory(2, category="goal"), memory(3, category="goal", scope=("project", "repo"))]
+    result = batches(mems, {m.id: [1.0, 0.0] for m in mems})
+    assert [[m.id for m in b] for b in result][0] == ["m2", "m3"]
+    assert [m.id for m in result[1]] == ["m1"]
+
+
+def test_a_merge_never_hides_a_name_or_number():
+    def note(text):
+        return Memory(id=text, content=text, category="goal", scope_type="user", scope_key="*")
+    globex = note("Land a suitable SDE2+ engineering role at Globex or Initech")
+    acme = note("The user wants to land a Software Engineer III role in Payments at Acme, Springfield.")
+    assert _loses_detail(globex, acme)
+    ac = note("The user needs a 27 inch 4K monitor under 500 dollars")
+    assert _loses_detail(note("The user needs a monitor"), ac)
+    assert not _loses_detail(note("User prefers pytest over unittest"), note("The user likes pytest best"))
+    raw = json.dumps({"duplicates": [{"keep": 1, "drop": [2]}]})
+    assert verdict(raw, [globex, acme], {globex.id: [1, 0], acme.id: [1, 0]})[0] == []
+
+
+def test_nothing_is_relabelled_into_a_goal():
+    raw = json.dumps({"relabel": [{"note": 1, "kind": "goal"}]})
+    assert verdict(raw, [memory(1, category="decision")], {})[2] == []
+
+
 def test_verdict_keeps_only_valid_decisions():
-    batch = [memory(1), memory(2), memory(3, status="confirmed"), memory(4, status="confirmed"), memory(5)]
+    same = "the user prefers pytest"
+    batch = [memory(1, content=same), memory(2, content=same), memory(3, status="confirmed"),
+             memory(4, status="confirmed"), memory(5)]
     raw = "Here you go: " + json.dumps({
         "duplicates": [
             {"keep": 1, "drop": [2, 2, 1, 99, True]},   # repeats, self, out of range, bool
@@ -67,11 +97,11 @@ def test_verdict_keeps_only_valid_decisions():
             {"note": 1, "reason": "kept note"}, {"note": 5, "reason": "one-off detail"},
         ],
     })
-    merges, noise, relabels = verdict(raw, batch)
+    merges, noise, relabels = verdict(raw, batch, SAME)
     assert [(k.id, d.id) for k, d in merges] == [("m1", "m2")]
     assert [(m.id, r) for m, r in noise] == [("m5", "one-off detail")]
     assert relabels == []
-    assert verdict("no json here", batch) is None
+    assert verdict("no json here", batch, SAME) is None
 
 
 def test_relabel_needs_a_real_new_kind_and_one_change_per_note():
@@ -84,9 +114,17 @@ def test_relabel_needs_a_real_new_kind_and_one_change_per_note():
             {"note": 3, "kind": "goal"}, {"note": 4, "kind": "decision"}, {"note": 5, "kind": "fact"},
         ],
     })
-    _, noise, relabels = verdict(raw, batch)
+    _, noise, relabels = verdict(raw, batch, SAME)
     assert [m.id for m, _ in noise] == ["m5"]
     assert [(m.id, kind) for m, kind in relabels] == [("m1", "decision")]
+
+
+def test_a_merge_needs_the_notes_to_be_close_in_meaning():
+    a, b = memory(1, content="the user prefers pytest"), memory(2, content="the user prefers pytest")
+    raw = json.dumps({"duplicates": [{"keep": 1, "drop": [2]}]})
+    assert len(verdict(raw, [a, b], {"m1": [1, 0], "m2": [1, 0]})[0]) == 1
+    assert verdict(raw, [a, b], {"m1": [1, 0], "m2": [0.6, 0.8]})[0] == []  # cosine 0.6
+    assert verdict(raw, [a, b], {"m1": [1, 0]})[0] == [], "no vector, no merge"
 
 
 def seeded(tmp_path):
@@ -104,15 +142,17 @@ def seeded(tmp_path):
 
 
 def review_for(batch_prompt, keep, dup, noise, goal, task):
-    """The model's answer in terms of the numbers the prompt gave each note."""
+    """The model's answer in terms of the numbers this batch's prompt gave each note."""
     lines = [line for line in batch_prompt.splitlines() if line.startswith("[")]
-    by_text = {line.split(") ", 1)[1]: int(line[1:line.index("]")]) for line in lines}
-    return json.dumps({
-        "duplicates": [{"keep": by_text[keep.content], "drop": [by_text[dup.content]]}],
-        "noise": [{"note": by_text[noise.content], "reason": "one-off count"},
-                  {"note": by_text[goal.content], "reason": "should be protected"}],
-        "relabel": [{"note": by_text[task.content], "kind": "decision"}],
-    })
+    n = {line.split(") ", 1)[1]: int(line[1:line.index("]")]) for line in lines}
+    answer = {"duplicates": [], "noise": [], "relabel": []}
+    if keep.content in n:
+        answer["duplicates"].append({"keep": n[keep.content], "drop": [n[dup.content]]})
+        answer["noise"].append({"note": n[noise.content], "reason": "one-off count"})
+    if goal.content in n:
+        answer["noise"].append({"note": n[goal.content], "reason": "should be protected"})
+        answer["relabel"].append({"note": n[task.content], "kind": "decision"})
+    return json.dumps(answer)
 
 
 class ReviewingGenerator:
@@ -132,8 +172,9 @@ def test_dry_run_changes_nothing_but_reports_and_audits(tmp_path):
     assert [r["id"] for r in report["archived"]] == [noise.id]
     assert [(r["id"], r["to"]) for r in report["relabelled"]] == [(task.id, "decision")]
     assert len(service.active_memories()) == 5 and store.get(task.id).category == "goal"
-    [entry] = [json.loads(r["detail"]) for r in store.audit_entries() if r["action"] == "tidy"]
-    assert entry["applied"] is False and entry["merged"] == [[dup.id, keep.id]]
+    entries = [json.loads(r["detail"]) for r in store.audit_entries() if r["action"] == "tidy"]
+    assert [e["applied"] for e in entries] == [False, False]
+    assert [e["merged"] for e in entries] == [[], [[dup.id, keep.id]]]  # goals batch first
 
 
 def test_apply_retires_duplicates_and_noise_reversibly(tmp_path):
@@ -154,4 +195,4 @@ def test_apply_retires_duplicates_and_noise_reversibly(tmp_path):
 def test_unusable_review_is_counted_and_changes_nothing(tmp_path):
     service, _, *_ = seeded(tmp_path)
     report = tidy(service, CannedGenerator("sorry, no"), apply=True)
-    assert report["failed_batches"] == 1 and len(service.active_memories()) == 5
+    assert report["failed_batches"] == report["batches"] == 2 and len(service.active_memories()) == 5
