@@ -196,3 +196,18 @@ def test_unusable_review_is_counted_and_changes_nothing(tmp_path):
     service, _, *_ = seeded(tmp_path)
     report = tidy(service, CannedGenerator("sorry, no"), apply=True)
     assert report["failed_batches"] == report["batches"] == 2 and len(service.active_memories()) == 5
+
+
+def test_applying_a_reviewed_report_applies_exactly_it_and_skips_what_changed(tmp_path):
+    from yaadein.tidy import apply_report
+
+    service, store, keep, dup, noise, goal, task = seeded(tmp_path)
+    report = tidy(service, ReviewingGenerator([keep, dup, noise, goal, task]), apply=False)
+    report["archived"].append({"id": goal.id, "reason": "confirmed, must be skipped"})
+    service.relabel(task.id, "preference", "changed after the dry run")
+
+    done = apply_report(service, report, "tidy-test-dry-run.json")
+
+    assert done == {"merged": 1, "archived": 1, "relabelled": 0, "skipped": 2}
+    assert store.get(dup.id).superseded_by == keep.id and store.get(noise.id).status == "archived"
+    assert store.get(goal.id).status == "confirmed" and store.get(task.id).category == "preference"

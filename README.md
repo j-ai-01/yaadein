@@ -300,13 +300,18 @@ ordered by meaning within each project so duplicates sit side by side, and
 the model reviews 60 at a time. A duplicate is marked superseded by the note
 kept (which is reinforced and becomes yours if you said the duplicate); noise
 (one-session details, things the code already says, one-off tasks labelled as
-goals) is archived. Nothing is deleted, every change is audited with its
+goals) is archived; a note filed under the wrong kind is relabelled. A merge
+also needs the two notes to be close in meaning (cosine ≥ 0.80) and must not
+hide a name or number, since the model calls related notes duplicates.
+Applying a reviewed report applies exactly it, skipping any note that changed
+since. Nothing is deleted, every change is audited with its
 reason, and memories you confirmed are never touched. A dry run is the
 default; its report lands in `memory_store/reports/`.
 
 ```bash
 curl -X POST 'http://127.0.0.1:8899/memory/tidy'              # dry run: report only
-curl -X POST 'http://127.0.0.1:8899/memory/tidy?apply=true'   # apply
+curl -X POST 'http://127.0.0.1:8899/memory/tidy?report=tidy-<time>-dry-run.json'  # apply exactly that report
+curl -X POST 'http://127.0.0.1:8899/memory/tidy?apply=true'   # review again and apply
 # undo one change: clear superseded_by, or set status back to 'proposed'
 sqlite3 memory_store/memories.db "SELECT ts, action, memory_id, detail FROM audit_log WHERE action IN ('supersede','status:archived') ORDER BY id DESC LIMIT 20;"
 ```

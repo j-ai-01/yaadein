@@ -217,19 +217,25 @@ def _run_goal_backfill(days: int) -> None:
         _maintenance.release()
 
 
-def _run_tidy(apply: bool) -> None:
+def _run_tidy(apply: bool, report_name: Optional[str] = None) -> None:
     """Review every active memory for duplicates and noise (yaadein/tidy.py)
-    and write the report to MEMORY_REPORTS_DIR."""
+    and write the report to MEMORY_REPORTS_DIR; or, given a dry-run report's
+    name, apply exactly the changes it lists."""
     from datetime import datetime
 
     from yaadein.llm import build_generator
-    from yaadein.tidy import tidy
+    from yaadein.tidy import apply_report, tidy
 
     log = logging.getLogger(__name__)
     if not _maintenance.acquire(blocking=False):
         log.warning("tidy not started: another maintenance job is running")
         return
     try:
+        if report_name:
+            report = json.loads((MEMORY_REPORTS_DIR / report_name).read_text())
+            done = apply_report(get_memory_service(), report, report_name)
+            log.info("tidy report %s applied: %s", report_name, done)
+            return
         report = tidy(get_memory_service(), build_generator(), apply)
         MEMORY_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
         path = MEMORY_REPORTS_DIR / f"tidy-{datetime.now():%Y%m%d-%H%M%S}{'' if apply else '-dry-run'}.json"
@@ -273,10 +279,16 @@ def _run_profile_build(only_if_due: bool = False) -> None:
 
 
 @app.post("/memory/tidy")
-async def memory_tidy(background_tasks: BackgroundTasks, apply: bool = False):
+async def memory_tidy(background_tasks: BackgroundTasks, apply: bool = False, report: Optional[str] = None):
     """Queue a review of every active memory that merges duplicates and
     archives noise (reversibly, audited). apply=false (the default) only
-    writes a report of what it would do."""
+    writes a report of what it would do; report=<a dry-run report's file
+    name> applies exactly that report's changes, with no new review."""
+    if report is not None:
+        if Path(report).name != report or not (MEMORY_REPORTS_DIR / report).is_file():
+            return JSONResponse(status_code=404, content={"error": f"no tidy report named {report!r}"})
+        background_tasks.add_task(_run_tidy, True, report)
+        return {"status": "queued", "report": report}
     background_tasks.add_task(_run_tidy, apply)
     return {"status": "queued", "apply": apply}
 

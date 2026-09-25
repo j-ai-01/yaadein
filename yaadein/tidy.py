@@ -216,6 +216,44 @@ def verdict(raw: str, batch: List[Memory], vectors: dict) -> Optional[Tuple[list
     return merges, noise, relabels
 
 
+def apply_report(service, report: dict, name: str) -> dict:
+    """Apply exactly the changes a dry-run report lists (what was reviewed),
+    with no model call. Each change is re-checked against the store first and
+    skipped if the note changed since the dry run: no longer active, now
+    confirmed, or (for a relabel) no longer of the kind the report saw.
+    Returns counts of what was applied and skipped."""
+    active = {m.id: m for m in service.active_memories()}
+
+    def usable(memory_id):
+        memory = active.get(memory_id)
+        return memory is not None and memory.status != "confirmed"
+
+    done = {"merged": 0, "archived": 0, "relabelled": 0, "skipped": 0}
+    for change in report.get("merged", []):
+        if usable(change["dropped"]) and change["kept"] in active:
+            dropped = active.pop(change["dropped"])
+            service.supersede(dropped.id, change["kept"], f"duplicate (tidy report {name})")
+            service.reinforce(change["kept"], dropped.source_session, dropped.said_by)
+            done["merged"] += 1
+        else:
+            done["skipped"] += 1
+    for change in report.get("archived", []):
+        if usable(change["id"]):
+            active.pop(change["id"])
+            service.archive(change["id"], f"noise (tidy report {name}): {change['reason']}")
+            done["archived"] += 1
+        else:
+            done["skipped"] += 1
+    for change in report.get("relabelled", []):
+        if usable(change["id"]) and active[change["id"]].category == change["from"]:
+            service.relabel(change["id"], change["to"], f"was {change['from']} (tidy report {name})")
+            done["relabelled"] += 1
+        else:
+            done["skipped"] += 1
+    service.audit("tidy", {"applied_report": name, **done})
+    return done
+
+
 def tidy(service, generator: TextGenerator, apply: bool) -> dict:
     """Review every active memory once, batch by batch (reviews run a few at
     a time; changes are applied in order). With apply=False nothing changes:
