@@ -20,10 +20,12 @@ from yaadein.types import Memory
 
 REBUILD_AFTER = timedelta(hours=24)
 # The whole memory store goes in (tens of thousands of tokens) and a thinking
-# model reasons before it writes: at 16k output tokens the first real build ran
-# out before writing a word. Qwen allows 65k.
-OUTPUT_TOKENS = 60000
-TIMEOUT_SECONDS = 900.0
+# model reasons before it writes: at 16k output tokens one build ran out before
+# writing a word, and an uncapped one reasoned for over 20 minutes. So thinking
+# is capped (it counts toward the output budget), leaving room for the page.
+OUTPUT_TOKENS = 32000
+REASONING_TOKENS = 16000
+TIMEOUT_SECONDS = 600.0
 _CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
 _PROFILE_PROMPT = """You maintain a profile page about a person, built only from the \

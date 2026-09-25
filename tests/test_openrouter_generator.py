@@ -187,3 +187,39 @@ def test_a_long_job_gets_its_own_budget_but_shares_the_spend_ledger(monkeypatch,
     assert (everyday._max_output_tokens, long_job._max_output_tokens) == (16000, 60000)
     assert long_job._client.timeout.read == 900.0
     assert everyday._ledger is long_job._ledger
+
+
+def test_thinking_is_capped_only_when_asked(tmp_path):
+    generator, _, seen = make(tmp_path, [reply("page"), reply("page")])
+    generator.generate("x")
+    capped = OpenRouterGenerator(
+        KEY, ["qwen/qwen3.7-flash"], ledger=SpendLedger(tmp_path / "s2.json", 2.0),
+        reasoning_tokens=16000, transport=httpx.MockTransport(lambda r: (seen.append(r), reply("page"))[1]),
+    )
+    capped.generate("x")
+    assert json.loads(seen[0].content)["reasoning"] == {"exclude": True}
+    assert json.loads(seen[1].content)["reasoning"] == {"exclude": True, "max_tokens": 16000}
+
+
+def test_a_request_kept_alive_with_filler_still_times_out_and_is_not_retried(tmp_path):
+    import time
+
+    calls = []
+
+    def dripping(request):
+        calls.append(request)
+
+        def body():
+            for _ in range(50):  # OpenRouter-style keep-alive whitespace, never an answer
+                time.sleep(0.02)
+                yield b" "
+        return httpx.Response(200, content=body())
+
+    generator = OpenRouterGenerator(
+        KEY, ["qwen/qwen3.7-flash"], ledger=SpendLedger(tmp_path / "spend.json", 2.0),
+        timeout_seconds=0.1, backoff_seconds=0, transport=httpx.MockTransport(dripping),
+    )
+    started = time.monotonic()
+    with pytest.raises(GenerationError, match="no answer within"):
+        generator.generate("x")
+    assert time.monotonic() - started < 0.5 and len(calls) == 1

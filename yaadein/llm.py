@@ -145,6 +145,7 @@ class OpenRouterGenerator:
         max_attempts: int = 3,
         backoff_seconds: float = 2.0,
         max_output_tokens: int = 16000,
+        reasoning_tokens: Optional[int] = None,
         transport: Optional[httpx.BaseTransport] = None,
     ):
         if not api_key:
@@ -159,6 +160,8 @@ class OpenRouterGenerator:
         self._max_attempts = max(1, max_attempts)
         self._backoff_seconds = backoff_seconds
         self._max_output_tokens = max_output_tokens
+        self._reasoning_tokens = reasoning_tokens
+        self._timeout_seconds = timeout_seconds
         self._client = httpx.Client(
             base_url=base_url,
             timeout=timeout_seconds,
@@ -175,20 +178,22 @@ class OpenRouterGenerator:
             "temperature": 0.2,
             "max_tokens": self._max_output_tokens,
             "provider": {"data_collection": "deny"},
-            "reasoning": {"exclude": True},  # thinking still happens; only the answer comes back
+            # Thinking still happens; only the answer comes back. A cap bounds how
+            # long a thinking model can reason (it counts toward max_tokens).
+            "reasoning": {"exclude": True, **({"max_tokens": self._reasoning_tokens} if self._reasoning_tokens else {})},
             "usage": {"include": True},
         }
         failure = "no attempt made"
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = self._client.post("/chat/completions", json=payload)
+                status, body = self._post(payload)
             except httpx.TransportError as error:
                 failure = f"network error ({type(error).__name__})"
             else:
-                if response.status_code == 200:
-                    return self._content(response)
-                failure = f"HTTP {response.status_code}: {self._error_message(response)}"
-                if response.status_code not in _RETRYABLE_STATUS:
+                if status == 200:
+                    return self._content(body)
+                failure = f"HTTP {status}: {self._error_message(body)}"
+                if status not in _RETRYABLE_STATUS:
                     raise GenerationError(f"OpenRouter request failed, {failure}")
             if attempt < self._max_attempts:
                 delay = self._backoff_seconds * 4 ** (attempt - 1)
@@ -199,11 +204,28 @@ class OpenRouterGenerator:
                 time.sleep(delay)
         raise GenerationError(f"OpenRouter request failed after {self._max_attempts} attempts, {failure}")
 
-    def _content(self, response: httpx.Response) -> str:
+    def _post(self, payload: dict) -> tuple:
+        """(status, body bytes) of one request, read as a stream under a total
+        deadline of timeout_seconds. The client's own timeout only limits the
+        gap between bytes, and OpenRouter keeps a slow request alive with
+        filler bytes, so without this a stuck upstream never times out.
+        Running out of time is not retried: the same request would run as long."""
+        deadline = time.monotonic() + self._timeout_seconds
+        with self._client.stream("POST", "/chat/completions", json=payload) as response:
+            chunks = []
+            for chunk in response.iter_bytes():
+                chunks.append(chunk)
+                if time.monotonic() > deadline:
+                    raise GenerationError(f"OpenRouter gave no answer within {self._timeout_seconds:.0f}s")
+            return response.status_code, b"".join(chunks)
+
+    def _content(self, raw: bytes) -> str:
         try:
-            body = response.json()
+            body = json.loads(raw)
         except ValueError as error:
             raise GenerationError("OpenRouter returned a response that isn't JSON") from error
+        if not isinstance(body, dict):
+            raise GenerationError("OpenRouter returned a response that isn't a JSON object")
         # A 200 can still carry an error object, e.g. when the upstream provider fails.
         if body.get("error"):
             raise GenerationError(f"OpenRouter returned an error: {self._describe(body['error'])}")
@@ -220,11 +242,11 @@ class OpenRouterGenerator:
         return content
 
     @classmethod
-    def _error_message(cls, response: httpx.Response) -> str:
+    def _error_message(cls, raw: bytes) -> str:
         try:
-            return cls._describe(response.json().get("error", ""))
-        except ValueError:
-            return response.text[:300]
+            return cls._describe(json.loads(raw).get("error", ""))
+        except (ValueError, AttributeError):
+            return raw.decode("utf-8", "replace")[:300]
 
     @staticmethod
     def _describe(error) -> str:
@@ -263,12 +285,16 @@ def _spend_ledger() -> SpendLedger:
 
 
 @lru_cache(maxsize=4)
-def build_generator(max_output_tokens: int = 16000, timeout_seconds: Optional[float] = None) -> TextGenerator:
+def build_generator(
+    max_output_tokens: int = 16000,
+    timeout_seconds: Optional[float] = None,
+    reasoning_tokens: Optional[int] = None,
+) -> TextGenerator:
     """The process-wide generator for config.LLM_PROVIDER. Cached (per output
     budget), so every extraction reuses one HTTP connection pool instead of
     building a client per call. A long job, like the profile page (tens of
     thousands of tokens in, and a thinking model reasons before answering),
-    asks for a bigger output budget and timeout."""
+    asks for a bigger output budget and timeout, and caps its thinking."""
     from config import (
         LLM_MONTHLY_BUDGET_USD, LLM_PROVIDER, LLM_TIMEOUT_SECONDS,
         OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_MODELS,
@@ -283,6 +309,7 @@ def build_generator(max_output_tokens: int = 16000, timeout_seconds: Optional[fl
             base_url=OPENROUTER_BASE_URL,
             timeout_seconds=timeout_seconds or LLM_TIMEOUT_SECONDS,
             max_output_tokens=max_output_tokens,
+            reasoning_tokens=reasoning_tokens,
         )
     if LLM_PROVIDER == "ollama":
         logger.info("extraction LLM: local Ollama")
