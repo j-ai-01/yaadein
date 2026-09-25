@@ -174,3 +174,16 @@ def test_generator_is_built_once_and_reused(monkeypatch, fresh_build_generator):
     monkeypatch.setattr(config, "OPENROUTER_API_KEY", KEY)
     monkeypatch.setattr(config, "LLM_PROVIDER", "openrouter")
     assert fresh_build_generator() is fresh_build_generator(), "one HTTP connection pool per process"
+
+
+def test_a_long_job_gets_its_own_budget_but_shares_the_spend_ledger(monkeypatch, fresh_build_generator):
+    import config
+
+    monkeypatch.setattr(config, "OPENROUTER_API_KEY", KEY)
+    monkeypatch.setattr(config, "LLM_PROVIDER", "openrouter")
+    everyday = fresh_build_generator()
+    long_job = fresh_build_generator(60000, 900.0)
+    assert everyday is fresh_build_generator(), "cached per budget"
+    assert (everyday._max_output_tokens, long_job._max_output_tokens) == (16000, 60000)
+    assert long_job._client.timeout.read == 900.0
+    assert everyday._ledger is long_job._ledger

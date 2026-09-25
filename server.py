@@ -270,7 +270,7 @@ def _run_profile_build(only_if_due: bool = False) -> None:
             service.latest_profile(), service.last_change(), datetime.now(timezone.utc)
         ):
             return
-        page = profile.build(service, build_generator())
+        page = profile.build(service, build_generator(profile.OUTPUT_TOKENS, profile.TIMEOUT_SECONDS))
         log.info("profile page %s built from %d memories", page["id"], page["memory_count"])
     except Exception:
         log.exception("profile build failed")

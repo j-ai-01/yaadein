@@ -19,6 +19,11 @@ from yaadein.llm import TextGenerator
 from yaadein.types import Memory
 
 REBUILD_AFTER = timedelta(hours=24)
+# The whole memory store goes in (tens of thousands of tokens) and a thinking
+# model reasons before it writes: at 16k output tokens the first real build ran
+# out before writing a word. Qwen allows 65k.
+OUTPUT_TOKENS = 60000
+TIMEOUT_SECONDS = 900.0
 _CITATION = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
 _PROFILE_PROMPT = """You maintain a profile page about a person, built only from the \

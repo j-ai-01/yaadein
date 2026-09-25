@@ -254,11 +254,23 @@ class OllamaGenerator:
 
 
 @lru_cache(maxsize=1)
-def build_generator() -> TextGenerator:
-    """The process-wide generator for config.LLM_PROVIDER. Cached, so every
-    extraction reuses one HTTP connection pool instead of building a client per call."""
+def _spend_ledger() -> SpendLedger:
+    """One ledger per process, shared by every generator, so concurrent calls
+    from different generators never lose each other's spend."""
+    from config import LLM_MONTHLY_BUDGET_USD, MEMORY_LLM_SPEND_LOG
+
+    return SpendLedger(MEMORY_LLM_SPEND_LOG, LLM_MONTHLY_BUDGET_USD)
+
+
+@lru_cache(maxsize=4)
+def build_generator(max_output_tokens: int = 16000, timeout_seconds: Optional[float] = None) -> TextGenerator:
+    """The process-wide generator for config.LLM_PROVIDER. Cached (per output
+    budget), so every extraction reuses one HTTP connection pool instead of
+    building a client per call. A long job, like the profile page (tens of
+    thousands of tokens in, and a thinking model reasons before answering),
+    asks for a bigger output budget and timeout."""
     from config import (
-        LLM_MONTHLY_BUDGET_USD, LLM_PROVIDER, LLM_TIMEOUT_SECONDS, MEMORY_LLM_SPEND_LOG,
+        LLM_MONTHLY_BUDGET_USD, LLM_PROVIDER, LLM_TIMEOUT_SECONDS,
         OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_MODELS,
     )
 
@@ -267,9 +279,10 @@ def build_generator() -> TextGenerator:
         return OpenRouterGenerator(
             OPENROUTER_API_KEY,
             OPENROUTER_MODELS,
-            ledger=SpendLedger(MEMORY_LLM_SPEND_LOG, LLM_MONTHLY_BUDGET_USD),
+            ledger=_spend_ledger(),
             base_url=OPENROUTER_BASE_URL,
-            timeout_seconds=LLM_TIMEOUT_SECONDS,
+            timeout_seconds=timeout_seconds or LLM_TIMEOUT_SECONDS,
+            max_output_tokens=max_output_tokens,
         )
     if LLM_PROVIDER == "ollama":
         logger.info("extraction LLM: local Ollama")
