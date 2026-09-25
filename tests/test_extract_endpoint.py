@@ -60,3 +60,26 @@ def test_goal_backfill_searches_each_transcript_once(tmp_path, monkeypatch):
     (root / "a.jsonl").write_text('{"grew": true}')
     server._run_goal_backfill(30)
     assert searched == ["a.jsonl", "a.jsonl"]
+
+
+def test_a_second_daemon_on_the_same_data_refuses_to_start(tmp_path):
+    import fcntl
+    import os
+    import subprocess
+    import sys
+
+    held = open(tmp_path / ".daemon.lock", "w")
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    probe = subprocess.run(
+        [sys.executable, "-c", "import server; server._hold_single_instance_lock()"],
+        env={**os.environ, "YAADEIN_DATA_DIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert probe.returncode != 0 and "another Yaadein daemon" in probe.stderr
+    held.close()
+    free = subprocess.run(
+        [sys.executable, "-c", "import server; server._hold_single_instance_lock(); print('ok')"],
+        env={**os.environ, "YAADEIN_DATA_DIR": str(tmp_path)},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert free.returncode == 0 and "ok" in free.stdout

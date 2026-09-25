@@ -24,6 +24,7 @@ from mcp.server.sse import SseServerTransport
 from pydantic import BaseModel
 
 from config import (
+    MEMORY_DIR,
     MEMORY_EXTRACT_LOG,
     MEMORY_GOALS_LOG,
     MEMORY_PROFILE_CHECK_SECONDS,
@@ -386,10 +387,27 @@ async def handle_sse(request: Request):
 app.mount("/messages", sse.handle_post_message)
 
 
+def _hold_single_instance_lock():
+    """Exit unless this is the only daemon on this data folder: two would both
+    write the SQLite store and the Chroma index (a daemon finishing a long job
+    during a graceful shutdown has already closed its port, so the port alone
+    can't tell). The OS releases the lock when the process ends, however it ends."""
+    import fcntl
+
+    MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    handle = open(MEMORY_DIR / ".daemon.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit(f"another Yaadein daemon is using {MEMORY_DIR}; not starting a second one")
+    return handle  # held open for the life of the process
+
+
 if __name__ == "__main__":
     import uvicorn
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    _instance_lock = _hold_single_instance_lock()
     uvicorn.run(app, host=SERVER_HOST, port=SERVER_PORT)
