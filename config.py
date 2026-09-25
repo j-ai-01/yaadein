@@ -91,6 +91,11 @@ MEMORY_TRANSCRIPT_MAX_CHARS = _env_int("TRANSCRIPT_MAX_CHARS", 16000)
 MEMORY_EXTRACT_LOG = MEMORY_DIR / ".extracted.json"
 # Transcripts already searched for goals (path -> content hash), see POST /memory/goals/backfill.
 MEMORY_GOALS_LOG = MEMORY_DIR / ".goals_backfill.json"
+# Tidy reports (what was merged and archived, and why), see POST /memory/tidy.
+MEMORY_REPORTS_DIR = MEMORY_DIR / "reports"
+# How often the daemon checks whether the profile page is due for its daily
+# rebuild (see yaadein/profile.py). 0 turns automatic rebuilds off.
+MEMORY_PROFILE_CHECK_SECONDS = _env_int("PROFILE_CHECK_INTERVAL", 3600)
 MEMORY_LLM_SPEND_LOG = MEMORY_DIR / ".llm_spend.json"
 
 # ── Transcript watcher ────────────────────────────────────

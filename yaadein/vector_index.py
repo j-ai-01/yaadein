@@ -71,6 +71,11 @@ class MemoryVectorIndex:
             for memory_id, dist in zip(ids, distances)
         ]
 
+    def vectors(self, memory_ids: List[str]) -> dict:
+        """The stored embedding of each id that has one, without re-embedding."""
+        result = self._collection.get(ids=list(memory_ids), include=["embeddings"])
+        return {i: list(v) for i, v in zip(result["ids"], result["embeddings"])}
+
     def delete(self, memory_id: str) -> None:
         """Remove a memory's embedding from the collection."""
         self._collection.delete(ids=[memory_id])

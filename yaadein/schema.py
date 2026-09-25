@@ -117,6 +117,19 @@ MIGRATIONS = [
     ALTER TABLE memories ADD COLUMN said_by TEXT
         CHECK (said_by IN ('user', 'assistant'));
     """,
+    # v5: the profile page (see profile.py): write-once versions, each with the
+    # memory ids its citations point to and the audit id it is current up to.
+    """
+    CREATE TABLE profiles (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        content TEXT NOT NULL,
+        sources TEXT NOT NULL,
+        memory_count INTEGER NOT NULL,
+        audit_mark INTEGER NOT NULL
+    );
+    CREATE INDEX idx_profiles_created ON profiles (created_at);
+    """,
 ]
 
 

@@ -4,6 +4,7 @@ audit log. Chroma (vector_index.py) only ever stores embeddings keyed by the
 same memory id — this module is where memories actually live.
 """
 
+import json
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -106,12 +107,21 @@ class MemoryStore:
             self._audit("retrieve", memory_id, None)
         self._conn.commit()
 
-    def set_status(self, memory_id: str, status: str) -> None:
+    def set_status(self, memory_id: str, status: str, reason: Optional[str] = None) -> None:
         """Transition a memory's status (e.g. proposed -> confirmed -> archived)."""
         self._conn.execute(
             "UPDATE memories SET status = ? WHERE id = ?", (status, memory_id)
         )
-        self._audit(f"status:{status}", memory_id, None)
+        self._audit(f"status:{status}", memory_id, reason)
+        self._conn.commit()
+
+    def supersede(self, memory_id: str, by_id: str, reason: Optional[str] = None) -> None:
+        """Mark a memory as replaced by another (e.g. a duplicate of it). It stays
+        in the store, out of recall; clearing superseded_by restores it."""
+        self._conn.execute(
+            "UPDATE memories SET superseded_by = ? WHERE id = ?", (by_id, memory_id)
+        )
+        self._audit("supersede", memory_id, f"{by_id}: {reason}" if reason else by_id)
         self._conn.commit()
 
     def reinforce(
@@ -205,7 +215,39 @@ class MemoryStore:
     def record_extraction(self, detail: str) -> None:
         """Audit one extraction pass (source, model, cost, memories touched) so
         every memory can be traced to the pass, model and transcript behind it."""
-        self._audit("extract", None, detail)
+        self.record("extract", detail)
+
+    def save_profile(self, profile: dict) -> dict:
+        """Store a new profile page version (write-once)."""
+        self._conn.execute(
+            "INSERT INTO profiles (id, created_at, content, sources, memory_count, audit_mark)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (profile["id"], profile["created_at"], profile["content"],
+             json.dumps(profile["sources"]), profile["memory_count"], profile["audit_mark"]),
+        )
+        self._conn.commit()
+        return profile
+
+    def latest_profile(self) -> Optional[dict]:
+        """The newest profile page, or None if none was built yet."""
+        row = self._conn.execute(
+            "SELECT * FROM profiles ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        return {**dict(row), "sources": json.loads(row["sources"])} if row else None
+
+    def last_change(self) -> int:
+        """Audit id of the latest change to any memory (added, reinforced,
+        retired, forgotten); retrievals and passes don't count."""
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM audit_log WHERE action IN"
+            " ('add', 'reinforce', 'forget', 'supersede') OR action LIKE 'status:%'"
+        ).fetchone()
+        return row[0]
+
+    def record(self, action: str, detail: str) -> None:
+        """Audit a pass that isn't about one memory (an extraction, a tidy
+        batch, a profile build)."""
+        self._audit(action, None, detail)
         self._conn.commit()
 
     def close(self) -> None:

@@ -36,9 +36,10 @@ below and extract durable facts worth remembering in future sessions.
 
 Extract ONLY:
 - preferences the user stated (tools, style, workflow)
-- goals: outcomes the user personally wants to reach (a role to land, something \
-to buy, a project to launch), with any deadline, budget or constraint. A \
-requirement, spec or task inside a project is not a goal
+- goals: outcomes the user personally wants to reach in their life, career or \
+a whole project (land a role, buy a flat, launch a product), with any deadline, \
+budget or constraint. A goal still matters weeks later; a feature, a screen, a \
+bug, a check or any other task inside a project is never a goal
 - decisions made, with their reasons
 - environment facts or project conventions not obvious from the code
 - gotchas: surprising problems and their causes
@@ -76,8 +77,11 @@ JSON:"""
 _GOALS_PROMPT = """You are a memory extraction system. Read the conversation transcript \
 below and list only the user's goals: outcomes the user personally wants to \
 reach (a role to land, something to buy, a project to launch), with any \
-deadline, budget or constraint. A requirement, spec or task inside a project \
-is not a goal. Keep proper names in each goal.
+deadline, budget or constraint: outcomes in their life, career or a whole \
+project (land a role, buy a flat, launch a product). A goal still matters weeks \
+later; a feature, a screen, a bug, a check or any other task inside a project \
+is never a goal. Most conversations state no new goal. Keep proper names in \
+each goal.
 
 Say who it came from. "user" means the user said it, or explicitly agreed to \
 it. "assistant" means only the AI suggested it and the user never confirmed it.

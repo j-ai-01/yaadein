@@ -49,6 +49,38 @@ class MemoryService:
         """Write one extraction pass to the audit log (see Extractor.extract)."""
         self._store.record_extraction(json.dumps(detail, ensure_ascii=False, sort_keys=True))
 
+    def audit(self, action: str, detail: dict) -> None:
+        """Write one pass (a tidy batch, a profile build) to the audit log."""
+        self._store.record(action, json.dumps(detail, ensure_ascii=False, sort_keys=True))
+
+    def save_profile(self, profile: dict) -> dict:
+        """Store a new profile page version (see profile.py)."""
+        return self._store.save_profile(profile)
+
+    def latest_profile(self) -> Optional[dict]:
+        """The newest profile page, or None."""
+        return self._store.latest_profile()
+
+    def last_change(self) -> int:
+        """Audit id of the latest change to any memory (see MemoryStore.last_change)."""
+        return self._store.last_change()
+
+    def active_memories(self) -> List[Memory]:
+        """Every memory still in use: not archived and not superseded."""
+        return [m for m in self._store.list() if m.status != "archived" and not m.superseded_by]
+
+    def vectors(self, memory_ids: List[str]) -> dict:
+        """Stored embeddings by memory id (see MemoryVectorIndex.vectors)."""
+        return self._index.vectors(memory_ids)
+
+    def supersede(self, memory_id: str, by_id: str, reason: Optional[str] = None) -> None:
+        """Retire a memory in favour of another (e.g. its duplicate); reversible."""
+        self._store.supersede(memory_id, by_id, reason)
+
+    def archive(self, memory_id: str, reason: Optional[str] = None) -> None:
+        """Take a memory out of recall and the briefing, keeping it; reversible."""
+        self._store.set_status(memory_id, "archived", reason)
+
     def remember(
         self,
         content: str,

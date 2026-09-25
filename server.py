@@ -9,6 +9,7 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -25,6 +26,8 @@ from pydantic import BaseModel
 from config import (
     MEMORY_EXTRACT_LOG,
     MEMORY_GOALS_LOG,
+    MEMORY_PROFILE_CHECK_SECONDS,
+    MEMORY_REPORTS_DIR,
     MEMORY_WATCH_INTERVAL_SECONDS,
     MEMORY_WATCH_LOOKBACK_SECONDS,
     MEMORY_WATCH_MAX_WAIT_SECONDS,
@@ -162,7 +165,8 @@ def _run_extraction(
         return None
 
 
-_goal_backfill = threading.Lock()
+# One long maintenance job at a time: goal backfill, tidy or a profile build.
+_maintenance = threading.Lock()
 
 
 def _run_goal_backfill(days: int) -> None:
@@ -173,24 +177,31 @@ def _run_goal_backfill(days: int) -> None:
     from yaadein.extractor import build_extractor
 
     log = logging.getLogger(__name__)
-    if not _goal_backfill.acquire(blocking=False):
-        log.warning("goal backfill already running; request ignored")
+    if not _maintenance.acquire(blocking=False):
+        log.warning("goal backfill not started: another maintenance job is running")
         return
     try:
         extractor = build_extractor()
         done = load_ingested(MEMORY_GOALS_LOG)
-        written = searched = failed = 0
+        todo = []
         for source in MEMORY_WATCH_SOURCES:
             if get_parser(source["format"]) is None:
                 continue
             for path in find_recent_transcripts(Path(source["root"]), days * 86400, glob=source["glob"]):
                 digest = file_hash(path)
-                if done.get(str(path)) == digest:
-                    continue
-                result = extractor.find_goals(
-                    path, source["harness"], sniff_project_path(path), path.stem, source["format"],
-                )
-                searched += 1
+                if done.get(str(path)) != digest:
+                    todo.append((path, digest, source))
+
+        def search(item):
+            path, _, source = item
+            return extractor.find_goals(
+                path, source["harness"], sniff_project_path(path), path.stem, source["format"],
+            )
+
+        written = failed = 0
+        # A few transcripts at a time: each model call takes about a minute.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for (path, digest, _), result in zip(todo, pool.map(search, todo)):
                 written += len(result.written)
                 if result.error:
                     failed += 1
@@ -198,11 +209,106 @@ def _run_goal_backfill(days: int) -> None:
                     continue
                 done[str(path)] = digest
                 save_ingested(done, MEMORY_GOALS_LOG)
-        log.info("goal backfill done: %d transcripts searched, %d goals saved, %d failed", searched, written, failed)
+        log.info("goal backfill done: %d transcripts searched, %d goals saved, %d failed", len(todo), written, failed)
     except Exception:
         log.exception("goal backfill stopped")
     finally:
-        _goal_backfill.release()
+        _maintenance.release()
+
+
+def _run_tidy(apply: bool) -> None:
+    """Review every active memory for duplicates and noise (yaadein/tidy.py)
+    and write the report to MEMORY_REPORTS_DIR."""
+    from datetime import datetime
+
+    from yaadein.llm import build_generator
+    from yaadein.tidy import tidy
+
+    log = logging.getLogger(__name__)
+    if not _maintenance.acquire(blocking=False):
+        log.warning("tidy not started: another maintenance job is running")
+        return
+    try:
+        report = tidy(get_memory_service(), build_generator(), apply)
+        MEMORY_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        path = MEMORY_REPORTS_DIR / f"tidy-{datetime.now():%Y%m%d-%H%M%S}{'' if apply else '-dry-run'}.json"
+        path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+        log.info(
+            "tidy %s: %d memories in %d batches (%d failed), %d merged, %d archived, $%.4f; report %s",
+            "applied" if apply else "dry run", report["memories"], report["batches"],
+            report["failed_batches"], len(report["merged"]), len(report["archived"]),
+            report["cost_usd"], path,
+        )
+    except Exception:
+        log.exception("tidy stopped")
+    finally:
+        _maintenance.release()
+
+
+def _run_profile_build(only_if_due: bool = False) -> None:
+    """Build a new profile page (yaadein/profile.py); with only_if_due, only
+    when the daily rebuild is due."""
+    from datetime import datetime, timezone
+
+    from yaadein import profile
+    from yaadein.llm import build_generator
+
+    log = logging.getLogger(__name__)
+    if not _maintenance.acquire(blocking=False):
+        log.info("profile build skipped: another maintenance job is running")
+        return
+    try:
+        service = get_memory_service()
+        if only_if_due and not profile.is_due(
+            service.latest_profile(), service.last_change(), datetime.now(timezone.utc)
+        ):
+            return
+        page = profile.build(service, build_generator())
+        log.info("profile page %s built from %d memories", page["id"], page["memory_count"])
+    except Exception:
+        log.exception("profile build failed")
+    finally:
+        _maintenance.release()
+
+
+@app.post("/memory/tidy")
+async def memory_tidy(background_tasks: BackgroundTasks, apply: bool = False):
+    """Queue a review of every active memory that merges duplicates and
+    archives noise (reversibly, audited). apply=false (the default) only
+    writes a report of what it would do."""
+    background_tasks.add_task(_run_tidy, apply)
+    return {"status": "queued", "apply": apply}
+
+
+@app.get("/memory/profile")
+async def memory_profile():
+    """The latest profile page: Markdown content, and the memory id behind
+    each [n] citation."""
+    page = get_memory_service().latest_profile()
+    if page is None:
+        return JSONResponse(status_code=404, content={"error": "no profile page yet"})
+    return page
+
+
+@app.post("/memory/profile/rebuild")
+async def memory_profile_rebuild(background_tasks: BackgroundTasks):
+    """Queue a profile page build now, without waiting for the daily one."""
+    background_tasks.add_task(_run_profile_build)
+    return {"status": "queued"}
+
+
+@app.on_event("startup")
+async def start_profile_schedule():
+    """Check hourly whether the profile page is due its daily rebuild."""
+    if MEMORY_PROFILE_CHECK_SECONDS <= 0:
+        return
+
+    async def profile_loop():
+        while True:
+            await asyncio.sleep(MEMORY_PROFILE_CHECK_SECONDS)
+            await asyncio.to_thread(_run_profile_build, True)
+
+    asyncio.create_task(profile_loop())
 
 
 @app.post("/memory/goals/backfill")
