@@ -67,10 +67,26 @@ def test_verdict_keeps_only_valid_decisions():
             {"note": 1, "reason": "kept note"}, {"note": 5, "reason": "one-off detail"},
         ],
     })
-    merges, noise = verdict(raw, batch)
+    merges, noise, relabels = verdict(raw, batch)
     assert [(k.id, d.id) for k, d in merges] == [("m1", "m2")]
     assert [(m.id, r) for m, r in noise] == [("m5", "one-off detail")]
+    assert relabels == []
     assert verdict("no json here", batch) is None
+
+
+def test_relabel_needs_a_real_new_kind_and_one_change_per_note():
+    batch = [memory(1, category="goal"), memory(2, category="goal"), memory(3, category="goal"),
+             memory(4, category="goal", status="confirmed"), memory(5, category="goal")]
+    raw = json.dumps({
+        "noise": [{"note": 5, "reason": "one-off task"}],
+        "relabel": [
+            {"note": 1, "kind": "decision"}, {"note": 2, "kind": "opinion"},
+            {"note": 3, "kind": "goal"}, {"note": 4, "kind": "decision"}, {"note": 5, "kind": "fact"},
+        ],
+    })
+    _, noise, relabels = verdict(raw, batch)
+    assert [m.id for m, _ in noise] == ["m5"]
+    assert [(m.id, kind) for m, kind in relabels] == [("m1", "decision")]
 
 
 def seeded(tmp_path):
@@ -82,10 +98,12 @@ def seeded(tmp_path):
     noise = service.propose(content="Test count was 212 on Tuesday", category="fact",
                             scope_type="user", scope_key="*", confidence=0.7)
     goal = service.remember("Land an Acme SWE III role", category="goal")  # confirmed
-    return service, store, keep, dup, noise, goal
+    task = service.propose(content="Each graph node gets exactly one person", category="goal",
+                           scope_type="user", scope_key="*", confidence=0.8, said_by="user")
+    return service, store, keep, dup, noise, goal, task
 
 
-def review_for(batch_prompt, keep, dup, noise, goal):
+def review_for(batch_prompt, keep, dup, noise, goal, task):
     """The model's answer in terms of the numbers the prompt gave each note."""
     lines = [line for line in batch_prompt.splitlines() if line.startswith("[")]
     by_text = {line.split(") ", 1)[1]: int(line[1:line.index("]")]) for line in lines}
@@ -93,6 +111,7 @@ def review_for(batch_prompt, keep, dup, noise, goal):
         "duplicates": [{"keep": by_text[keep.content], "drop": [by_text[dup.content]]}],
         "noise": [{"note": by_text[noise.content], "reason": "one-off count"},
                   {"note": by_text[goal.content], "reason": "should be protected"}],
+        "relabel": [{"note": by_text[task.content], "kind": "decision"}],
     })
 
 
@@ -107,30 +126,32 @@ class ReviewingGenerator:
 
 
 def test_dry_run_changes_nothing_but_reports_and_audits(tmp_path):
-    service, store, keep, dup, noise, goal = seeded(tmp_path)
-    report = tidy(service, ReviewingGenerator([keep, dup, noise, goal]), apply=False)
+    service, store, keep, dup, noise, goal, task = seeded(tmp_path)
+    report = tidy(service, ReviewingGenerator([keep, dup, noise, goal, task]), apply=False)
     assert [(r["kept"], r["dropped"]) for r in report["merged"]] == [(keep.id, dup.id)]
     assert [r["id"] for r in report["archived"]] == [noise.id]
-    assert len(service.active_memories()) == 4
+    assert [(r["id"], r["to"]) for r in report["relabelled"]] == [(task.id, "decision")]
+    assert len(service.active_memories()) == 5 and store.get(task.id).category == "goal"
     [entry] = [json.loads(r["detail"]) for r in store.audit_entries() if r["action"] == "tidy"]
     assert entry["applied"] is False and entry["merged"] == [[dup.id, keep.id]]
 
 
 def test_apply_retires_duplicates_and_noise_reversibly(tmp_path):
-    service, store, keep, dup, noise, goal = seeded(tmp_path)
-    tidy(service, ReviewingGenerator([keep, dup, noise, goal]), apply=True)
+    service, store, keep, dup, noise, goal, task = seeded(tmp_path)
+    tidy(service, ReviewingGenerator([keep, dup, noise, goal, task]), apply=True)
 
-    assert {m.id for m in service.active_memories()} == {keep.id, goal.id}
+    assert {m.id for m in service.active_memories()} == {keep.id, goal.id, task.id}
+    assert store.get(task.id).category == "decision" and store.get(goal.id).category == "goal"
     assert store.get(dup.id).superseded_by == keep.id
     assert store.get(noise.id).status == "archived"
     kept = store.get(keep.id)
     assert kept.said_by == "user" and kept.confidence > 0.7  # the duplicate's voice and weight carry over
     assert all(m["id"] not in (dup.id, noise.id) for m in service.recall("pytest"))
     actions = [r["action"] for r in store.audit_entries()]
-    assert "supersede" in actions and "status:archived" in actions
+    assert {"supersede", "status:archived", "category:decision"} <= set(actions)
 
 
 def test_unusable_review_is_counted_and_changes_nothing(tmp_path):
     service, _, *_ = seeded(tmp_path)
     report = tidy(service, CannedGenerator("sorry, no"), apply=True)
-    assert report["failed_batches"] == 1 and len(service.active_memories()) == 4
+    assert report["failed_batches"] == 1 and len(service.active_memories()) == 5

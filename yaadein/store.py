@@ -115,6 +115,14 @@ class MemoryStore:
         self._audit(f"status:{status}", memory_id, reason)
         self._conn.commit()
 
+    def set_category(self, memory_id: str, category: str, reason: Optional[str] = None) -> None:
+        """Refile a memory under another kind (e.g. a design choice filed as a goal)."""
+        self._conn.execute(
+            "UPDATE memories SET category = ? WHERE id = ?", (category, memory_id)
+        )
+        self._audit(f"category:{category}", memory_id, reason)
+        self._conn.commit()
+
     def supersede(self, memory_id: str, by_id: str, reason: Optional[str] = None) -> None:
         """Mark a memory as replaced by another (e.g. a duplicate of it). It stays
         in the store, out of recall; clearing superseded_by restores it."""
@@ -240,7 +248,8 @@ class MemoryStore:
         retired, forgotten); retrievals and passes don't count."""
         row = self._conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM audit_log WHERE action IN"
-            " ('add', 'reinforce', 'forget', 'supersede') OR action LIKE 'status:%'"
+            " ('add', 'reinforce', 'forget', 'supersede')"
+            " OR action LIKE 'status:%' OR action LIKE 'category:%'"
         ).fetchone()
         return row[0]
 

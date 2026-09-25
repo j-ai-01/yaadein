@@ -280,6 +280,39 @@ each transcript once per content, so a re-run only costs what changed):
 curl -X POST 'http://127.0.0.1:8899/memory/goals/backfill?days=365'
 ```
 
+### The profile page and tidying up
+
+**Profile page.** Once a day (checked hourly; only if memories changed), the
+daemon writes one short page about you from every active memory: who you
+are, your goals, your projects and where each stands, decisions, likes and
+dislikes, and open threads. One model call, about $0.003. Every bullet cites
+the memories behind it as `[n]`, and the stored page maps each `n` to a
+memory id, so any statement traces back to its memory, quote and
+conversation. Versions are kept.
+
+```bash
+curl http://127.0.0.1:8899/memory/profile                    # latest page + sources
+curl -X POST http://127.0.0.1:8899/memory/profile/rebuild    # build one now
+```
+
+**Tidy.** Reviews every active memory for duplicates and noise. Memories are
+ordered by meaning within each project so duplicates sit side by side, and
+the model reviews 60 at a time. A duplicate is marked superseded by the note
+kept (which is reinforced and becomes yours if you said the duplicate); noise
+(one-session details, things the code already says, one-off tasks labelled as
+goals) is archived. Nothing is deleted, every change is audited with its
+reason, and memories you confirmed are never touched. A dry run is the
+default; its report lands in `memory_store/reports/`.
+
+```bash
+curl -X POST 'http://127.0.0.1:8899/memory/tidy'              # dry run: report only
+curl -X POST 'http://127.0.0.1:8899/memory/tidy?apply=true'   # apply
+# undo one change: clear superseded_by, or set status back to 'proposed'
+sqlite3 memory_store/memories.db "SELECT ts, action, memory_id, detail FROM audit_log WHERE action IN ('supersede','status:archived') ORDER BY id DESC LIMIT 20;"
+```
+
+Goal search, tidy and profile builds share one lock: one runs at a time.
+
 ### Inspecting the brain
 
 **CLI** (the database is a plain file — `memory_store/memories.db`):
@@ -397,10 +430,10 @@ Every module now carries purpose docstrings — this table is the index:
 
 | File | What it is | Depends on |
 |---|---|---|
-| `server.py` | Daemon entrypoint: FastAPI + MCP-over-SSE, `/memory/extract`, watcher startup | everything below |
+| `server.py` | Daemon entrypoint: FastAPI + MCP-over-SSE, `/memory/extract`, goal search, tidy and profile endpoints, watcher and profile schedule | everything below |
 | `config.py` | All knobs, env-overridable (`YAADEIN_*`) | — |
 | `yaadein/schema.py` | SQLite tables + versioned migrations | — |
-| `yaadein/types.py` | `Memory` and `Candidate` dataclasses | — |
+| `yaadein/types.py` | `Memory`, `Episode` and `Candidate` dataclasses | — |
 | `yaadein/store.py` | **Truth layer**: CRUD on memories, every mutation audit-logged | schema, types |
 | `yaadein/vector_index.py` | **Meaning layer**: Chroma embeddings, `Embedder` protocol | utils/chroma_client |
 | `yaadein/scopes.py` | Project identity: git remote → repo root → path | — |
@@ -410,8 +443,10 @@ Every module now carries purpose docstrings — this table is the index:
 | `yaadein/redact.py` | Secret scrubbing (secret env values + patterns + long hex + entropy) — runs before any LLM sees text | — |
 | `yaadein/gates.py` | Hallucination defense: grounding, budget, confidence floor, batch dedupe | types, config |
 | `yaadein/llm.py` | `TextGenerator` protocol, `OpenRouterGenerator` (fallback models, retries, spend cap), `OllamaGenerator`, `build_generator()` | config |
-| `yaadein/extractor.py` | Pipeline orchestrator: hash idempotency + turn bookmark + reinforce-vs-propose | all of the above |
-| `yaadein/watcher.py` | Finds recently-active transcripts, sniffs their project cwd | — |
+| `yaadein/extractor.py` | Pipeline orchestrator: hash idempotency + turn bookmark + reinforce-vs-propose; goals-only pass | all of the above |
+| `yaadein/watcher.py` | Finds recent transcripts, decides when each is due (`ReadingSchedule`), sniffs their project cwd | — |
+| `yaadein/tidy.py` | Duplicate/noise review: embedding-ordered batches, validated verdicts, reversible changes | service, llm |
+| `yaadein/profile.py` | The profile page: note numbering, citations → memory ids, daily rebuild rule | service, llm |
 | `utils/*` | Small helpers: chroma client, file hash, processed-log, ollama check | — |
 
 **Flow 1 — explicit save** (agent calls `remember`):

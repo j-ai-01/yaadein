@@ -77,6 +77,10 @@ class MemoryService:
         """Retire a memory in favour of another (e.g. its duplicate); reversible."""
         self._store.supersede(memory_id, by_id, reason)
 
+    def relabel(self, memory_id: str, category: str, reason: Optional[str] = None) -> None:
+        """Refile a memory under another kind; audited, reversible."""
+        self._store.set_category(memory_id, category, reason)
+
     def archive(self, memory_id: str, reason: Optional[str] = None) -> None:
         """Take a memory out of recall and the briefing, keeping it; reversible."""
         self._store.set_status(memory_id, "archived", reason)
