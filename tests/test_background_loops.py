@@ -33,7 +33,7 @@ def test_supervised_loop_restarts_after_a_crash(monkeypatch):
 
 
 def test_a_hung_job_times_out_and_the_next_one_runs(monkeypatch):
-    monkeypatch.setattr(server, "EXTRACTION_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setitem(server.JOB_LIMIT_SECONDS, "test-worker", 0.05)
     release = threading.Event()
 
     async def scenario():

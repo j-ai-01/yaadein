@@ -760,3 +760,23 @@ def test_goal_pass_failure_is_returned(tmp_path):
     extractor, store, _ = make_extractor(tmp_path, SequencedGenerator([]))
     assert extractor.find_goals(transcript, "claude-code").error is not None
     assert store.list() == []
+
+
+def test_a_pass_stops_between_windows_at_its_deadline_and_the_next_continues(tmp_path, monkeypatch):
+    monkeypatch.setattr("yaadein.extractor.MEMORY_TRANSCRIPT_MAX_CHARS", 120)
+    texts = [f"Turn {i}: we deploy through the blue pipeline, step {i}." for i in range(8)]
+    transcript = write_turns(tmp_path, texts)
+    gen = LoggingGenerator("[]")
+    extractor, _, _ = make_extractor(tmp_path, gen)
+
+    # Already past the deadline: one window still gets read, then it stops.
+    first = extractor.extract(transcript, stop_at=0)
+    assert first.partial is True and first.error is None
+    assert len(gen.prompts) == 1
+
+    rest = extractor.extract(transcript)
+    assert rest.partial is False and rest.error is None
+    read = "".join(gen.prompts)
+    assert all(f"Turn {i}:" in read for i in range(8)), "no turn skipped"
+    assert gen.prompts.count(gen.prompts[0]) == 1, "the finished window isn't read again"
+    assert extractor.extract(transcript).already_processed is True

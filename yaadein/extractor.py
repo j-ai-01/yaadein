@@ -10,6 +10,7 @@ bookmark advances after each window, so a failure resumes where it stopped.
 
 import json
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -162,6 +163,7 @@ class ExtractionResult:
     already_processed: bool = False
     error: Optional[str] = None
     episode_id: Optional[str] = None
+    partial: bool = False  # stopped at stop_at between windows; the next pass continues
 
 
 def _stat_key(stat_or_record) -> tuple:
@@ -188,6 +190,7 @@ class Extractor:
         project_path: Optional[str] = None,
         session_id: Optional[str] = None,
         transcript_format: str = "claude-jsonl",
+        stop_at: Optional[float] = None,
     ) -> ExtractionResult:
         """Mine one transcript for durable facts and write survivors as
         proposed memories (or reinforce existing near-duplicates).
@@ -196,6 +199,10 @@ class Extractor:
         successful run, returns immediately with already_processed=True.
         Incremental: only turns after the last run's bookmark are distilled,
         so growing transcripts don't get re-mined from the start each time.
+        Bounded: past `stop_at` (a time.monotonic() value) it stops between
+        windows with result.partial set, after at least one window, so one
+        huge transcript can't hold the reader for hours; the next pass resumes
+        at the bookmark.
         """
         parser = get_parser(transcript_format)
         if parser is None:
@@ -225,7 +232,12 @@ class Extractor:
         if bookmark > len(turns):  # transcript rewritten/truncated
             bookmark = 0
         result = ExtractionResult()
+        windows_read = 0
         for turn_count, text in transcript_windows(turns[bookmark:], MEMORY_TRANSCRIPT_MAX_CHARS):
+            if stop_at is not None and windows_read and time.monotonic() >= stop_at:
+                result.partial = True
+                return result  # bookmark is at the last finished window
+            windows_read += 1
             window_end = bookmark + turn_count
             self._extract_window(
                 text, result, transcript_path, source_harness, project_path,

@@ -57,7 +57,20 @@ faulthandler.register(signal.SIGUSR1, all_threads=True)
 _loop_state: dict = {}
 _background: set = set()  # asyncio only holds weak references to tasks
 _workers: dict = {}
-EXTRACTION_TIMEOUT_SECONDS = 30 * 60  # one transcript or one page build, at most
+# Each pass reads a transcript for at most READ_BUDGET_SECONDS, stopping
+# between windows (the next pass continues), so one huge transcript can't hold
+# the reader for hours while short chats wait. The job limits are safety nets
+# above that: a window's model call can take ~10 minutes with retries, and a
+# profile build ~30.
+READ_BUDGET_SECONDS = 10 * 60
+JOB_LIMIT_SECONDS = {"watcher": 22 * 60, "profile": 40 * 60}
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def _now() -> str:
@@ -87,13 +100,13 @@ def _supervise(name: str, loop_body) -> None:
 
 async def _in_worker(name: str, fn, *args):
     """Run the blocking `fn` on this loop's own worker thread, giving up after
-    EXTRACTION_TIMEOUT_SECONDS. A job that times out keeps its thread and the
-    loop gets a fresh one, so one hung job can't stop every later one."""
+    JOB_LIMIT_SECONDS[name]. A job that times out keeps its thread and the loop
+    gets a fresh one, so one hung job can't stop every later one."""
     if name not in _workers:
         _workers[name] = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
     job = asyncio.get_running_loop().run_in_executor(_workers[name], fn, *args)
     try:
-        return await asyncio.wait_for(job, EXTRACTION_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(job, JOB_LIMIT_SECONDS.get(name, 30 * 60))
     except asyncio.TimeoutError:
         _workers.pop(name).shutdown(wait=False)
         raise
@@ -148,7 +161,10 @@ async def start_transcript_watcher():
                         MEMORY_WATCH_LOOKBACK_SECONDS,
                         glob=source["glob"],
                     )
-                    for transcript in schedule.due(recent, extract_log, time.time()):
+                    # Smallest first: a short chat shouldn't wait behind a huge session.
+                    due = sorted(schedule.due(recent, extract_log, time.time()), key=_size)
+                    for transcript in due:
+                        state["reading"], state["reading_since"] = transcript.name, _now()
                         try:
                             result = await _in_worker(
                                 "watcher",
@@ -158,10 +174,13 @@ async def start_transcript_watcher():
                                 transcript.stem,
                                 source["harness"],
                                 source["format"],
+                                time.monotonic() + READ_BUDGET_SECONDS,
                             )
                         except asyncio.TimeoutError:
-                            log.warning("reading %s took over %ss; skipped for now", transcript, EXTRACTION_TIMEOUT_SECONDS)
+                            log.warning("reading %s took over %ss; skipped for now", transcript, JOB_LIMIT_SECONDS["watcher"])
                             result = None
+                        state.pop("reading", None)
+                        state.pop("reading_since", None)
                         state["last_read_at"] = _now()
                         schedule.finished(
                             transcript, result is not None and not result.error, time.time()
@@ -197,6 +216,7 @@ def _run_extraction(
     session_id: Optional[str],
     harness: str,
     transcript_format: str = "claude-jsonl",
+    stop_at: Optional[float] = None,
 ):
     """Run the extraction pipeline for one transcript, log the outcome and
     return its ExtractionResult (None if it raised).
@@ -214,12 +234,14 @@ def _run_extraction(
             project_path=project_path,
             session_id=session_id,
             transcript_format=transcript_format,
+            stop_at=stop_at,
         )
         level = logging.WARNING if result.error else logging.INFO
         log.log(
             level,
-            "extraction for %s: %d written, %d reinforced, error=%s",
+            "extraction for %s: %d written, %d reinforced, error=%s%s",
             transcript_path, len(result.written), len(result.reinforced), result.error,
+            " (read part of it; the next pass continues)" if result.partial else "",
         )
         return result
     except Exception:
@@ -412,7 +434,7 @@ async def start_profile_schedule():
             try:
                 await _in_worker("profile", _run_profile_build, True)
             except asyncio.TimeoutError:
-                logging.getLogger(__name__).warning("profile page build took over %ss; skipped", EXTRACTION_TIMEOUT_SECONDS)
+                logging.getLogger(__name__).warning("profile page build took over %ss; skipped", JOB_LIMIT_SECONDS["profile"])
 
     _supervise("profile", profile_loop)
 
