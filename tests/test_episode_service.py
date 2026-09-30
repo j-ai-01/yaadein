@@ -127,3 +127,29 @@ def test_no_episode_index_degrades_gracefully(tmp_path):
     with pytest.raises(RuntimeError):
         service.record_episode(summary="s", excerpt="e",
                                scope_type="user", scope_key="*")
+
+
+def test_timeline_groups_recent_conversations_by_day(tmp_path):
+    service, store = make_service(tmp_path)
+    add = lambda summary, days_ago, **extra: store.add_episode(Episode(
+        id="", scope_type=extra.get("scope_type", "user"), scope_key=extra.get("scope_key", "*"),
+        summary=summary, excerpt="x", source_harness=extra.get("source", "claude-code"),
+        created_at=_iso(days_ago=days_ago)))
+    add("hi", 0)
+    add("Split the server into modules and added route tests", 0, scope_type="project",
+        scope_key="/Users/me/workplace/Assistant")
+    add("Fixed the memory watcher", 0, scope_type="project", scope_key="git@github.com:me/yaadein.git", source="codex")
+    add("Planned the apartment layout", 3)
+    add("Too old to show", 20)
+
+    result = service.timeline(days=14, highlights_per_day=2)
+
+    assert result["total"] == 4
+    today, earlier = result["timeline"]
+    assert today["conversations"] == 3
+    assert today["sources"] == {"claude-code": 2, "codex": 1}
+    assert set(today["projects"]) == {"Assistant", "yaadein"}
+    # The two most substantial conversations of the day, not the greeting.
+    assert [h["summary"] for h in today["highlights"]] == [
+        "Split the server into modules and added route tests", "Fixed the memory watcher"]
+    assert earlier["highlights"][0]["summary"] == "Planned the apartment layout"

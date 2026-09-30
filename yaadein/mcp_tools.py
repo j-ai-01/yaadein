@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 _MEMORY_TOOLS = {
     "remember", "recall_memory", "forget_memory", "memory_briefing",
-    "recall_conversations", "read_conversation",
+    "recall_conversations", "read_conversation", "conversation_timeline",
 }
 
 
@@ -28,8 +28,8 @@ def is_memory_tool(name: str) -> bool:
 
 
 def memory_tool_definitions() -> list:
-    """MCP tool definitions (name, description, input schema) for
-    remember/recall_memory/forget_memory/memory_briefing, advertised to agents
+    """MCP tool definitions (name, description, input schema) for the memory
+    and conversation tools, advertised to agents
     via list_tools. Descriptions are written for the calling agent, not humans —
     they steer when and how it invokes each tool."""
     return [
@@ -130,6 +130,29 @@ def memory_tool_definitions() -> list:
             },
         ),
         types.Tool(
+            name="conversation_timeline",
+            description=(
+                "What the user has been doing, day by day, over the last N days "
+                "(default 14), across all their projects and AI tools: how many "
+                "conversations each day, which projects and tools, and the most "
+                "substantial conversations' summaries with episode ids. Use for "
+                "'what have I been working on', 'what did we do last week'. "
+                "Follow up with read_conversation for one conversation in full."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 90,
+                        "description": "How many days back to cover (default 14).",
+                    },
+                },
+                "required": [],
+            },
+        ),
+        types.Tool(
             name="read_conversation",
             description=(
                 "Fetch one past conversation's summary, verbatim excerpt, and "
@@ -199,6 +222,9 @@ def _dispatch(name: str, arguments: dict, service: MemoryService) -> object:
         return service.recall_episodes(
             arguments["query"], project_key=_project_key(arguments)
         )
+
+    if name == "conversation_timeline":
+        return service.timeline(days=arguments.get("days", 14))
 
     if name == "read_conversation":
         episode_id = arguments["episode_id"]

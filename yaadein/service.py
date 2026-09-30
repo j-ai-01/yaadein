@@ -9,7 +9,7 @@ since embeddings alone under-rank exact-term matches).
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
 
 from config import (
@@ -238,6 +238,48 @@ class MemoryService:
             "scope_key": e.scope_key, "score": round(s, 4),
         } for e, s in scored[:top_k]]
 
+    def timeline(self, days: int = 14, highlights_per_day: int = 4) -> dict:
+        """What happened day by day over the last `days` days (1-90): for each
+        local date, newest first, how many conversations there were, in which
+        tools and projects, and the most substantial ones (the longest summaries)
+        with their episode ids for read_conversation.
+
+        Covers every project on purpose: it's a history of the user's own work,
+        asked for by the user, not context for an agent inside one project."""
+        days = max(1, min(int(days or 14), 90))
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        by_day: dict = {}
+        for episode in self._store.list_episodes():  # newest first
+            try:
+                when = datetime.fromisoformat(episode.created_at)
+            except (ValueError, TypeError):
+                continue
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            if when < cutoff:
+                break
+            day = by_day.setdefault(when.astimezone().date().isoformat(), {"sources": {}, "projects": {}, "episodes": []})
+            source = episode.source_harness or "unknown"
+            day["sources"][source] = day["sources"].get(source, 0) + 1
+            project = project_name(episode)
+            if project:
+                day["projects"][project] = day["projects"].get(project, 0) + 1
+            day["episodes"].append(episode)
+        timeline = []
+        for date, day in by_day.items():  # already newest first
+            richest = sorted(day["episodes"], key=lambda e: len(e.summary), reverse=True)[:highlights_per_day]
+            timeline.append({
+                "date": date,
+                "conversations": len(day["episodes"]),
+                "sources": day["sources"],
+                "projects": sorted(day["projects"], key=day["projects"].get, reverse=True),
+                "highlights": [
+                    {"id": e.id, "source": e.source_harness, "project": project_name(e), "summary": e.summary[:300]}
+                    for e in richest
+                ],
+            })
+        return {"days": days, "total": sum(day["conversations"] for day in timeline), "timeline": timeline}
+
     def read_episode(self, episode_id: str) -> Optional[dict]:
         """Fetch one episode's full detail plus the ids of facts extracted
         from it, or None if the episode id is unknown."""
@@ -404,3 +446,13 @@ def get_memory_service() -> MemoryService:
             ),
         )
     return _service
+
+
+def project_name(episode: Episode) -> Optional[str]:
+    """A short name for an episode's project: the last part of its path or git
+    remote (".../Assistant" -> "Assistant", "git@github.com:me/app.git" -> "app"),
+    or None for a conversation that isn't tied to a project."""
+    if episode.scope_type != "project" or not episode.scope_key:
+        return None
+    tail = episode.scope_key.rstrip("/").replace(":", "/").split("/")[-1]
+    return tail[:-4] if tail.endswith(".git") else tail

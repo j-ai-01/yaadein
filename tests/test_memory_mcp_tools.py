@@ -32,10 +32,10 @@ def make_service(tmp_path):
     )
 
 
-def test_tool_definitions_expose_six_tools():
+def test_tool_definitions_expose_the_memory_tools():
     names = {t.name for t in memory_tool_definitions()}
-    assert names == {"remember", "recall_memory", "forget_memory",
-                     "memory_briefing", "recall_conversations", "read_conversation"}
+    assert names == {"remember", "recall_memory", "forget_memory", "memory_briefing",
+                     "recall_conversations", "read_conversation", "conversation_timeline"}
 
 
 def test_non_memory_tool_returns_none(tmp_path):
