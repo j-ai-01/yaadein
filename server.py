@@ -4,9 +4,11 @@ endpoint and a background transcript watcher that drive automatic extraction.
 """
 
 import asyncio
+import faulthandler
 import json
 import logging
 import os
+import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -46,6 +48,56 @@ from utils.ingest_tracker import load_ingested, save_ingested
 
 app = FastAPI(title="Yaadein")
 
+# Diagnosing a hang: `kill -USR1 <pid>` writes every thread's stack to the log.
+faulthandler.register(signal.SIGUSR1, all_threads=True)
+
+# The background loops (reading transcripts, the daily profile page). Their
+# last activity is reported by /health, so a loop that stops is visible: J.ai
+# shows memory as not learning when the watcher goes quiet.
+_loop_state: dict = {}
+_background: set = set()  # asyncio only holds weak references to tasks
+_workers: dict = {}
+EXTRACTION_TIMEOUT_SECONDS = 30 * 60  # one transcript or one page build, at most
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _supervise(name: str, loop_body) -> None:
+    """Run the async `loop_body` forever as a background task. If it crashes,
+    the error is logged and it restarts 30s later, instead of silently ending."""
+    log = logging.getLogger(__name__)
+
+    async def run():
+        while True:
+            try:
+                await loop_body()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("%s loop crashed; restarting in 30s", name)
+                _loop_state.setdefault(name, {})["last_crash_at"] = _now()
+            await asyncio.sleep(30)
+
+    task = asyncio.create_task(run())
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+async def _in_worker(name: str, fn, *args):
+    """Run the blocking `fn` on this loop's own worker thread, giving up after
+    EXTRACTION_TIMEOUT_SECONDS. A job that times out keeps its thread and the
+    loop gets a fresh one, so one hung job can't stop every later one."""
+    if name not in _workers:
+        _workers[name] = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+    job = asyncio.get_running_loop().run_in_executor(_workers[name], fn, *args)
+    try:
+        return await asyncio.wait_for(job, EXTRACTION_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        _workers.pop(name).shutdown(wait=False)
+        raise
+
 
 @app.on_event("startup")
 async def start_transcript_watcher():
@@ -80,8 +132,10 @@ async def start_transcript_watcher():
     schedule = ReadingSchedule(MEMORY_WATCH_QUIET_SECONDS, MEMORY_WATCH_MAX_WAIT_SECONDS)
 
     async def watch_loop():
+        state = _loop_state.setdefault("watcher", {})
         while True:
             await asyncio.sleep(MEMORY_WATCH_INTERVAL_SECONDS)
+            state["last_cycle_at"] = _now()
             try:
                 extract_log = load_ingested(MEMORY_EXTRACT_LOG)
             except Exception:
@@ -95,14 +149,20 @@ async def start_transcript_watcher():
                         glob=source["glob"],
                     )
                     for transcript in schedule.due(recent, extract_log, time.time()):
-                        result = await asyncio.to_thread(
-                            _run_extraction,
-                            str(transcript),
-                            sniff_project_path(transcript),
-                            transcript.stem,
-                            source["harness"],
-                            source["format"],
-                        )
+                        try:
+                            result = await _in_worker(
+                                "watcher",
+                                _run_extraction,
+                                str(transcript),
+                                sniff_project_path(transcript),
+                                transcript.stem,
+                                source["harness"],
+                                source["format"],
+                            )
+                        except asyncio.TimeoutError:
+                            log.warning("reading %s took over %ss; skipped for now", transcript, EXTRACTION_TIMEOUT_SECONDS)
+                            result = None
+                        state["last_read_at"] = _now()
                         schedule.finished(
                             transcript, result is not None and not result.error, time.time()
                         )
@@ -111,13 +171,14 @@ async def start_transcript_watcher():
                         "watcher cycle failed for source %s", source["harness"]
                     )
 
-    asyncio.create_task(watch_loop())
+    _supervise("watcher", watch_loop)
 
 
 @app.get("/health")
 async def health():
-    """Liveness check for the daemon."""
-    return {"status": "ok"}
+    """Liveness check for the daemon, with when each background loop last ran
+    (UTC), so a caller can tell the service is up but not learning."""
+    return {"status": "ok", "loops": _loop_state}
 
 
 class ExtractRequest(BaseModel):
@@ -344,11 +405,16 @@ async def start_profile_schedule():
         return
 
     async def profile_loop():
+        state = _loop_state.setdefault("profile", {})
         while True:
             await asyncio.sleep(MEMORY_PROFILE_CHECK_SECONDS)
-            await asyncio.to_thread(_run_profile_build, True)
+            state["last_check_at"] = _now()
+            try:
+                await _in_worker("profile", _run_profile_build, True)
+            except asyncio.TimeoutError:
+                logging.getLogger(__name__).warning("profile page build took over %ss; skipped", EXTRACTION_TIMEOUT_SECONDS)
 
-    asyncio.create_task(profile_loop())
+    _supervise("profile", profile_loop)
 
 
 @app.post("/memory/goals/backfill")
