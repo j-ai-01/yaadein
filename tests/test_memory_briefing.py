@@ -101,7 +101,7 @@ def test_briefing_lists_goals_first_including_unconfirmed(tmp_path):
         scope_key="*", confidence=0.9, evidence="applying to Acme",
     )
     result = service.briefing()
-    assert list(result)[:2] == ["about_user", "goals"]
+    assert list(result)[:3] == ["rules", "about_user", "goals"]
     assert [m["content"] for m in result["goals"]] == ["Land an Acme SWE III offer"]
     assert result["goals"][0]["unconfirmed"] is True
 

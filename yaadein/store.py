@@ -243,6 +243,23 @@ class MemoryStore:
         ).fetchone()
         return {**dict(row), "sources": json.loads(row["sources"])} if row else None
 
+    def rules(self) -> dict:
+        """The user's name and rules, or empty ones if never set."""
+        row = self._conn.execute("SELECT name, rules, updated_at FROM rules WHERE id = 1").fetchone()
+        return dict(row) if row else {"name": "", "rules": "", "updated_at": None}
+
+    def save_rules(self, name: str, rules: str) -> dict:
+        """Replace the user's name and rules, auditing the change."""
+        saved = {"name": name, "rules": rules, "updated_at": _now()}
+        self._conn.execute(
+            "INSERT INTO rules (id, name, rules, updated_at) VALUES (1, :name, :rules, :updated_at)"
+            " ON CONFLICT (id) DO UPDATE SET name = :name, rules = :rules, updated_at = :updated_at",
+            saved,
+        )
+        self._audit("rules", None, json.dumps({"name": name, "rules": rules}))
+        self._conn.commit()
+        return saved
+
     def last_change(self) -> int:
         """Audit id of the latest change to any memory (added, reinforced,
         retired, forgotten); retrievals and passes don't count."""

@@ -130,6 +130,16 @@ MIGRATIONS = [
     );
     CREATE INDEX idx_profiles_created ON profiles (created_at);
     """,
+    # v6: the user's own name and rules, sent word for word by every harness.
+    # One row; Yaadein is the only place they're kept (J.ai edits them here).
+    """
+    CREATE TABLE rules (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        name TEXT NOT NULL,
+        rules TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    """,
 ]
 
 

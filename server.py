@@ -413,6 +413,24 @@ async def memory_wrong(memory_id: str):
     return {"id": memory_id, "status": "archived"}
 
 
+class RulesBody(BaseModel):
+    name: str = ""
+    rules: str = ""
+
+
+@app.get("/rules")
+async def get_rules():
+    """The user's own name and rules. Yaadein is the only place they're kept;
+    every harness gets them in memory_briefing."""
+    return get_memory_service().rules()
+
+
+@app.put("/rules")
+async def put_rules(body: RulesBody):
+    """Replace the user's name and rules (J.ai's Memory page edits them here)."""
+    return get_memory_service().save_rules(body.name, body.rules)
+
+
 @app.post("/memory/profile/rebuild")
 async def memory_profile_rebuild(background_tasks: BackgroundTasks):
     """Queue a profile page build now, without waiting for the daily one."""

@@ -76,7 +76,7 @@ def test_memory_briefing_returns_sections(tmp_path):
     )
     briefing = json.loads(handle_memory_tool("memory_briefing", {}, service))
     assert set(briefing) == {
-        "about_user", "goals", "facts", "decisions", "gotchas", "conflicts", "recent_conversations",
+        "rules", "about_user", "goals", "facts", "decisions", "gotchas", "conflicts", "recent_conversations",
     }
     assert briefing["facts"][0]["content"] == "User prefers pytest"
 

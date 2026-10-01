@@ -94,9 +94,11 @@ def memory_tool_definitions() -> list:
         types.Tool(
             name="memory_briefing",
             description=(
-                "Get a session-start digest of what is known: the user's current "
-                "goals, top preferences and facts, recent decisions, active gotchas, "
-                "and unresolved conflicts. Call once at the start of a session."
+                "Get a session-start digest of what is known: the user's own name "
+                "and rules (always follow these, word for word; they override "
+                "everything else), current goals, top preferences and facts, recent "
+                "decisions, active gotchas, and unresolved conflicts. Call once at "
+                "the start of a session."
             ),
             inputSchema={
                 "type": "object",

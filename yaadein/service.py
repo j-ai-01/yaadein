@@ -66,6 +66,15 @@ class MemoryService:
         """The newest profile page, or None."""
         return self._store.latest_profile()
 
+    def rules(self) -> dict:
+        """The user's own name and rules (always followed, word for word)."""
+        return self._store.rules()
+
+    def save_rules(self, name: str, rules: str) -> dict:
+        """Replace the user's name and rules (trimmed; name up to 80
+        characters, rules up to 4000)."""
+        return self._store.save_rules(name.strip()[:80], rules.strip()[:4000])
+
     def last_change(self) -> int:
         """Audit id of the latest change to any memory (see MemoryStore.last_change)."""
         return self._store.last_change()
@@ -346,7 +355,7 @@ class MemoryService:
         """Build the session-start digest for the `memory_briefing` tool: current
         goals (confirmed or proposed), top confirmed facts/preferences by
         retrieval count, recent decisions, active gotchas (confirmed or
-        proposed), and any unresolved conflicts —
+        proposed), any unresolved conflicts, and the user's own rules —
         each capped per config.MEMORY_BRIEFING_LIMITS and scoped to `project_key`."""
         candidates = [
             m for m in self._store.list()
@@ -398,6 +407,7 @@ class MemoryService:
         page = self._store.latest_profile()
         about = {"built_at": page["created_at"], "text": plain_profile(page["content"])} if page else None
         return {
+            "rules": self._store.rules(),
             "about_user": about,
             "goals": [to_dict(m) for m in goals],
             "facts": [to_dict(m) for m in facts],

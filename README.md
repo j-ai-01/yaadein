@@ -280,6 +280,20 @@ each transcript once per content, so a re-run only costs what changed):
 curl -X POST 'http://127.0.0.1:8899/memory/goals/backfill?days=365'
 ```
 
+### Your rules
+
+Yaadein is the one source of truth for everything about you, your own name
+and rules included. They're kept in one row (schema v6), every change is
+audited, and `memory_briefing` returns them first, so every harness that
+reads your memory (J.ai, Claude Code, Codex) follows them word for word. J.ai's
+Memory page edits them here.
+
+```bash
+curl http://127.0.0.1:8899/rules                                  # {name, rules, updated_at}
+curl -X PUT http://127.0.0.1:8899/rules -H 'content-type: application/json' \
+  -d '{"name": "Sam", "rules": "Ask before pushing."}'
+```
+
 ### The profile page and tidying up
 
 **Profile page.** Once a day (checked hourly; only if memories changed), the
